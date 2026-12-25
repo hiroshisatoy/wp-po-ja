@@ -1,0 +1,4 @@
+interface:
+  display_name: "WP PO JA"
+  short_description: "WordPress.org 日本語 PO 翻訳・監査 (wpja)"
+  default_prompt: "Use $wp-po-ja to inspect, download, translate, and audit WordPress.org Japanese PO files with python3 -m wpja."

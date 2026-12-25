@@ -1,0 +1,358 @@
+"""Comprehensive unit and end-to-end CLI tests for wpja (zero external dependencies)."""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+from wpja.cli import main as cli_main
+from wpja.cst import compute_entry_id, parse_po, strip_non_header_msgstr
+from wpja.glossary import match_glossary_for_source
+from wpja.glotpress import parse_statistics_html, resolve_slug
+from wpja.linter import lint_documents, lint_entry, normalize_translation
+from wpja.review import build_aspect_slice
+from wpja.tm import TranslationMemory
+
+SAMPLE_HEADER = (
+    'msgid ""\n'
+    'msgstr ""\n'
+    '"Project-Id-Version: Plugins - Sample - Stable (latest release)\\n"\n'
+    '"Content-Type: text/plain; charset=UTF-8\\n"\n'
+    '"Plural-Forms: nplurals=1; plural=0;\\n"\n'
+)
+
+
+class CSTTests(unittest.TestCase):
+    def test_lossless_parse_and_multiline_update_preserves_non_msgstr_bytes(self):
+        source = (
+            SAMPLE_HEADER
+            + "\n"
+            + "#. translators: %s is user name\n"
+            + "#: includes/admin.php:42\n"
+            + "#, php-format, gp-priority: high\n"
+            + 'msgctxt "greeting"\n'
+            + 'msgid ""\n'
+            + '"Hello %s,\\n"\n'
+            + '"Welcome back!"\n'
+            + 'msgstr ""\n'
+            + "\n"
+            + 'msgid "One item"\n'
+            + 'msgid_plural "%d items"\n'
+            + 'msgstr[0] ""\n'
+            + "\n"
+            + '#~ msgid "Obsolete"\n'
+            + '#~ msgstr "廃止"\n'
+        )
+        doc = parse_po(source)
+        self.assertEqual(doc.nplurals, 1)
+        self.assertEqual(doc.obsolete_count, 1)
+        self.assertEqual(len(doc.entries), 2)
+
+        e1, e2 = doc.entries
+        self.assertEqual(e1.msgctxt, "greeting")
+        self.assertEqual(e1.msgid, "Hello %s,\nWelcome back!")
+        self.assertEqual(e1.priority, "high")
+        self.assertIn("translators: %s is user name", e1.extracted_comments[0])
+
+        updated_src, changed = doc.apply_updates(
+            {
+                e1.entry_id: {"msgstr": 'こんにちは %s さん、\n"ようこそ" !'},
+                e2.entry_id: {"msgstr[0]": "%d件の項目"},
+            }
+        )
+        self.assertEqual(changed, 2)
+        self.assertEqual(
+            strip_non_header_msgstr(source),
+            strip_non_header_msgstr(updated_src),
+        )
+        reparsed = parse_po(updated_src)
+        self.assertEqual(
+            reparsed.get_by_id(e1.entry_id).msgstr,
+            'こんにちは %s さん、\n"ようこそ" !',
+        )
+        self.assertEqual(reparsed.get_by_id(e2.entry_id).msgstr_plural[0], "%d件の項目")
+
+        # Refuses overwrite without replace=True
+        with self.assertRaisesRegex(ValueError, "--replace"):
+            reparsed.apply_updates({e2.entry_id: {"msgstr[0]": "%d個の項目"}}, replace=False)
+
+
+class GlossaryAndTMTests(unittest.TestCase):
+    def test_dynamic_per_entry_glossary_injection(self):
+        hits = match_glossary_for_source(
+            "Sorry, your browser or role is not allowed to access this device."
+        )
+        self.assertIn("Sorry,", hits)
+        self.assertIn("browser", hits)
+        self.assertEqual(hits["role"], "権限グループ")
+        self.assertEqual(hits["device"], "端末")
+        self.assertIn("is not allowed to", hits)
+        # Unrelated glossary terms are NOT injected
+        self.assertNotIn("taxonomy", hits)
+        self.assertNotIn("Gutenberg", hits)
+
+    def test_tm_exact_priority_and_similarity(self):
+        stable = parse_po(
+            SAMPLE_HEADER
+            + '\nmsgid "Settings"\nmsgstr "設定"\n'
+            + '\nmsgid "Wait for the discard to finish before updating the ticket."\n'
+            + 'msgstr "チケットを更新する前に、破棄処理が完了するまでお待ちください。"\n'
+        )
+        readme = parse_po(SAMPLE_HEADER + '\nmsgid "Settings"\nmsgstr "設定画面"\n')
+
+        tm = TranslationMemory()
+        tm.add_document(readme, "wp-plugins-foo-stable-readme-ja.po", local_plugin=True)
+        tm.add_document(stable, "wp-plugins-foo-stable-ja.po", local_plugin=True)
+
+        # `stable` code PO always wins over `stable-readme`
+        exact = tm.lookup_exact(("", "Settings", ""))
+        self.assertEqual(exact[0].msgstr, "設定")
+        self.assertEqual(exact[0].source, "wp-plugins-foo-stable-ja.po")
+
+        # Similarity finds sibling sentence
+        sim = tm.lookup_similar("Wait for the discard to finish before updating the issue.")
+        self.assertTrue(sim)
+        self.assertIn("破棄処理が完了するまでお待ちください", sim[0].msgstr)
+
+
+class LinterAndNormalizerTests(unittest.TestCase):
+    def _single_entry_diags(
+        self,
+        msgid: str,
+        msgstr: str,
+        *,
+        comment: str = "",
+        msgid_plural: str = "",
+        msgstr_plural: dict[int, str] | None = None,
+    ):
+        if msgid_plural:
+            pl_lines = "\n".join(
+                f'msgstr[{k}] "{v}"' for k, v in (msgstr_plural or {0: msgstr}).items()
+            )
+            body = f'msgid "{msgid}"\nmsgid_plural "{msgid_plural}"\n{pl_lines}\n'
+        else:
+            body = f'msgid "{msgid}"\nmsgstr "{msgstr}"\n'
+        cmt = f"#. {comment}\n" if comment else ""
+        doc = parse_po(SAMPLE_HEADER + "\n" + cmt + body)
+        return lint_entry(doc.entries[0], file_name="sample.po", nplurals=1)
+
+    def test_tier1_errors_fullwidth_placeholders_html_and_extra_plural(self):
+        # Fullwidth characters
+        for ch in "（）＆～！？：Ａｚ０９￥　":
+            diags = self._single_entry_diags("Example", f"例{ch}")
+            self.assertTrue(any(d.rule == "E04_FULLWIDTH" for d in diags), ch)
+
+        # Placeholder mismatch
+        diags = self._single_entry_diags("Hello %1$s and %2$s", "こんにちは %1$s")
+        self.assertTrue(any(d.rule == "E01_PLACEHOLDER" for d in diags))
+
+        # HTML tag mismatch
+        diags = self._single_entry_diags("Click <strong>here</strong>", "ここをクリック")
+        self.assertTrue(any(d.rule == "E02_HTML_TAG" for d in diags))
+
+        # Extra plural in Japanese nplurals=1
+        diags = self._single_entry_diags(
+            "One",
+            "",
+            msgid_plural="Many",
+            msgstr_plural={0: "1件", 1: "複数件"},
+        )
+        self.assertTrue(any(d.rule == "E03_EXTRA_PLURAL" for d in diags))
+
+    def test_tier2_warnings_spacing_punctuation_and_protected_code(self):
+        for bad, expected_rule in (
+            ("PHPエラーログ", "W03_EN_JA_SPACE"),
+            ("1 時間", "W03_NUMBER_UNIT_SPACE"),
+            ("PR #%d の状態", "W03_HASH_SPACE"),
+            ("設定 : 値", "W03_COLON_SPACE"),
+            ("準備できましたか?", "W02_QMARK_SPACE"),
+            ("説明(補足)です。", "W02_PAREN_OUTER_SPACE"),
+            ("( 例: WordPress )", "W02_PAREN_INNER_SPACE"),
+            ("(説明。)", "W02_PAREN_PERIOD_INSIDE"),
+            ("エラー (%s) 。", "W02_JP_PUNCT_SPACE"),
+            ("1~10件", "W02_ASCII_TILDE_RANGE"),
+            ("デバイスを選択", "W01_GLOSSARY"),
+        ):
+            with self.subTest(bad=bad):
+                diags = self._single_entry_diags("Source (%s)", bad)
+                self.assertTrue(
+                    any(d.rule == expected_rule for d in diags),
+                    f"{bad} -> {[d.rule for d in diags]}",
+                )
+
+        # Clean prose + protected code/URL/eコマース passes with 0 diagnostics
+        clean = (
+            "PHP エラーログ、1時間、PR #%dの状態、eコマース (1〜10件)。"
+            "<code>PHPコード（例）</code> https://example.com/a,b"
+        )
+        self.assertEqual(self._single_entry_diags("Source #%d <code>x</code>", clean), [])
+
+    def test_tier0_normalizer_protects_code_and_fixes_prose(self):
+        raw = "  範囲 1～10　件 <code>a～b　</code> を保存しました 。 "
+        norm = normalize_translation("Save range.", raw)
+        self.assertEqual(norm, "範囲 1〜10 件 <code>a～b　</code> を保存しました。")
+
+    def test_cross_file_drift_and_tier3_review_rules(self):
+        p1 = Path("wp-plugins-x-stable-ja.po")
+        p2 = Path("wp-plugins-x-stable-readme-ja.po")
+        d1 = parse_po(SAMPLE_HEADER + '\nmsgid "API Token"\nmsgstr "API トークン"\n')
+        d2 = parse_po(SAMPLE_HEADER + '\nmsgid "API Token"\nmsgstr "API キー"\n')
+        diags = lint_documents([(p1, d1), (p2, d2)])
+        self.assertTrue(any(d.rule == "W05_CROSS_FILE_DRIFT" for d in diags))
+
+        cl = self._single_entry_diags(
+            "Fixes bug", "バグを修正しました。", comment="Found in changelog list item."
+        )
+        self.assertTrue(any(d.rule == "R02_CHANGELOG_STYLE" for d in cl))
+        faq = self._single_entry_diags(
+            "Does it work?", "動作しますか。", comment="Found in faq header."
+        )
+        self.assertTrue(any(d.rule == "R03_FAQ_HEADER" for d in faq))
+
+
+class GlotPressAndCLIEndToEndTests(unittest.TestCase):
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            code = cli_main(argv)
+        return code, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_slug_resolution_and_stats_html_parsing(self):
+        self.assertEqual(
+            resolve_slug("https://ja.wordpress.org/plugins/two-factor/").slug,
+            "two-factor",
+        )
+        self.assertFalse(
+            resolve_slug("https://translate.wordpress.org/locale/ja/default/wp-plugins/two-factor/").inferred
+        )
+        inferred = resolve_slug("Two Factor")
+        self.assertEqual(inferred.slug, "two-factor")
+        self.assertTrue(inferred.inferred)
+
+        html = """
+        <table>
+          <tr>
+            <td class="set-name"><a href="/projects/wp-plugins/two-factor/stable/ja/default/">Stable (latest release)</a> 95%</td>
+            <td class="stats translated">190</td>
+            <td class="stats fuzzy">2</td>
+            <td class="stats untranslated">8</td>
+            <td class="stats waiting">0</td>
+            <td class="stats changesrequested">—</td>
+          </tr>
+        </table>
+        """
+        rows = parse_statistics_html(html, "two-factor", "ja", "default")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["project"], "stable")
+        self.assertEqual(rows[0]["percent"], 95.0)
+        self.assertEqual(rows[0]["untranslated"], 8)
+        self.assertIsNone(rows[0]["changesrequested"])
+
+    def test_end_to_end_deduplicated_batch_apply_review_and_finish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            po_dir = root / "po"
+            po_dir.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(root), "config", "user.name", "Tester"], check=True)
+
+            stable_po = po_dir / "wp-plugins-demo-stable-ja.po"
+            readme_po = po_dir / "wp-plugins-demo-stable-readme-ja.po"
+
+            # "Save settings" appears in BOTH stable and readme!
+            stable_po.write_text(
+                SAMPLE_HEADER
+                + '\n#, gp-priority: high\nmsgid "Save settings"\nmsgstr ""\n'
+                + '\nmsgid "Select browser"\nmsgstr ""\n',
+                encoding="utf-8",
+            )
+            readme_po.write_text(
+                SAMPLE_HEADER
+                + '\nmsgid "Save settings"\nmsgstr ""\n'
+                + '\n#. Found in changelog list item.\nmsgid "Fixes compatibility"\nmsgstr ""\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(root), "commit", "-q", "-m", "demo の PO を取得"], check=True)
+
+            # 1. `wpja batch` deduplicates "Save settings" across both files into 3 unique items
+            batch_file = root / "batch.json"
+            code, _, err = self._run_cli(
+                ["batch", "--slug", "demo", "--po-dir", str(po_dir), "-o", str(batch_file)]
+            )
+            self.assertEqual(code, 0, err)
+            packet = json.loads(batch_file.read_text(encoding="utf-8"))
+            self.assertEqual(packet["count"], 3)
+            save_id = compute_entry_id("", "Save settings", "")
+            browser_id = compute_entry_id("", "Select browser", "")
+            fix_id = compute_entry_id("", "Fixes compatibility", "")
+
+            save_rec = next(e for e in packet["entries"] if e["id"] == save_id)
+            self.assertEqual(len(save_rec["targets"]), 2)
+            browser_rec = next(e for e in packet["entries"] if e["id"] == browser_id)
+            self.assertEqual(browser_rec["glossary"]["browser"], "ブラウザー")
+
+            # 2. `wpja apply` blocks broken fullwidth input via Write-time Lint Gate
+            bad_ans = root / "bad.json"
+            bad_ans.write_text(
+                json.dumps({save_id: "設定を保存！"}), encoding="utf-8"
+            )
+            code, _, err = self._run_cli(
+                ["apply", "--slug", "demo", "--po-dir", str(po_dir), str(bad_ans)]
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("E04_FULLWIDTH", err)
+
+            # 3. `wpja apply` writes valid translations simultaneously to BOTH stable & readme
+            good_ans = root / "good.json"
+            good_ans.write_text(
+                json.dumps(
+                    {
+                        save_id: "設定を保存",
+                        browser_id: "ブラウザーを選択",
+                        fix_id: "互換性を修正",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            code, out, err = self._run_cli(
+                ["apply", "--slug", "demo", "--po-dir", str(po_dir), str(good_ans), "--normalize"]
+            )
+            self.assertEqual(code, 0, err)
+
+            # 4. `wpja review --aspect ui` & `wpja audit` pass cleanly
+            code, rev_out, _ = self._run_cli(
+                ["review", "--slug", "demo", "--po-dir", str(po_dir), "--aspect", "ui", "--json"]
+            )
+            self.assertEqual(code, 0)
+            self.assertGreaterEqual(json.loads(rev_out)["total"], 2)
+
+            code, aud_out, _ = self._run_cli(
+                ["audit", "--slug", "demo", "--po-dir", str(po_dir), "--json"]
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(aud_out)["total"], 0)
+
+            # 5. `wpja finish --commit` validates msgfmt + HEAD invariance + commits ONLY POs
+            # Leave an untracked scratch file in root to verify `--only` commit isolation
+            (root / "untracked.txt").write_text("do not commit", encoding="utf-8")
+            code, fin_out, err = self._run_cli(
+                ["finish", "--slug", "demo", "--po-dir", str(po_dir), "--commit", "--json"]
+            )
+            self.assertEqual(code, 0, err)
+            fin_data = json.loads(fin_out)
+            self.assertTrue(fin_data["ok"])
+            self.assertTrue(fin_data["commit"])
+            self.assertEqual(len(fin_data["markdown_links"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
