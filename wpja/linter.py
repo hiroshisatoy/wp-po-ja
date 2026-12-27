@@ -104,6 +104,7 @@ MISSING_EN_JA_SPACE_PAT = re.compile(
 KATAKANA_SPACE_PAT = re.compile(r"[ァ-ヺー]+[ \t]+[ァ-ヺー]+")
 BAD_VIEW_PAT = re.compile(r"閲覧|を見る|参照する")
 CHANGELOG_POLITE_PAT = re.compile(r"(?:です|ます|ました|でした)。?\s*$")
+COMMA_LIST_COMMENT_RE = re.compile(r"comma[- ]separated|separated by commas", re.IGNORECASE)
 
 NATURAL_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (
@@ -283,6 +284,10 @@ def lint_entry(
             return diags
 
     comments_joined = "\n".join((*entry.extracted_comments, *entry.translator_comments)).lower()
+    is_comma_list = bool(
+        COMMA_LIST_COMMENT_RE.search(comments_joined)
+        or COMMA_LIST_COMMENT_RE.search(entry.msgctxt)
+    )
 
     for field, text in entry.all_translations():
         if not text:
@@ -357,6 +362,8 @@ def lint_entry(
         # Tier 2: Punctuation rules
         for rule_id, rule_desc, pat, sug in PUNCT_RULES:
             for m in pat.finditer(prose):
+                if rule_id == "W02_ASCII_PUNCT" and m.group() == "," and is_comma_list:
+                    continue
                 _emit("warning", rule_id, field, f"{rule_desc}: {m.group()!r}", text, sug)
 
         # Tier 2: Spacing rules (numbers, #%d, colons, ASCII<->JP boundaries)
