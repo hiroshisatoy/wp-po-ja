@@ -31,8 +31,13 @@ from wpja.glossary import (
     get_merged_glossary,
     glossary_stats,
     match_glossary_for_source,
-    resolve_glossary_csv_path,
     sync_official_glossary,
+    sync_project_glossary,
+)
+from wpja.glossary_db import (
+    infer_project_slug_from_filename,
+    resolve_glossary_db_path,
+    search_glossary_db,
 )
 from wpja.glotpress import (
     DEFAULT_PROJECTS,
@@ -227,6 +232,18 @@ def cmd_sync(args: argparse.Namespace) -> int:
     if updated_paths and not args.no_commit:
         commit_sha = commit_only_files(updated_paths, f"{slug} の PO を取得")
 
+    # Best-effort sync of the plugin's GlotPress Project Glossary into SQLite
+    project_glossary_info: dict | None = None
+    if not getattr(args, "no_glossary", False):
+        try:
+            project_glossary_info = sync_project_glossary(
+                slug,
+                locale=args.locale,
+                translation_set=args.translation_set,
+            )
+        except Exception:
+            project_glossary_info = None
+
     rows = [
         {"state": state, **_summarize_doc(path, doc)}
         for path, state, doc in results
@@ -234,7 +251,12 @@ def cmd_sync(args: argparse.Namespace) -> int:
     if args.json:
         print(
             json.dumps(
-                {"slug": slug, "commit": commit_sha, "files": rows},
+                {
+                    "slug": slug,
+                    "commit": commit_sha,
+                    "files": rows,
+                    "project_glossary": project_glossary_info,
+                },
                 ensure_ascii=False,
                 indent=2,
             )
@@ -246,6 +268,13 @@ def cmd_sync(args: argparse.Namespace) -> int:
             f"[{row['state']}] {row['file']}: {row['translated']}/{row['total']} "
             f"({row['percent']}%) | 未完了 {row['pending']}"
         )
+    if project_glossary_info and project_glossary_info.get("total_rows", 0) > 0:
+        subs = ", ".join(
+            f"{s['subproject']}={s['rows']}"
+            for s in project_glossary_info.get("subprojects", [])
+            if s.get("rows", 0) > 0
+        )
+        print(f"プロジェクト用語集を SQLite へ同期: {slug} ({subs})")
     if commit_sha:
         print(f"コミット完了: {commit_sha} ({slug} の PO を取得)")
     return 0
@@ -315,7 +344,12 @@ def cmd_batch(args: argparse.Namespace) -> int:
             if entry.references:
                 item["refs"] = list(entry.references[:3])
 
-            glossary_hits = match_glossary_for_source(entry.msgid, entry.msgid_plural)
+            batch_slug = args.slug or infer_project_slug_from_filename(path.name)
+            glossary_hits = match_glossary_for_source(
+                entry.msgid,
+                entry.msgid_plural,
+                slug=batch_slug,
+            )
             if glossary_hits:
                 item["glossary"] = glossary_hits
 
@@ -819,11 +853,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.set_defaults(func=cmd_finish)
 
     # glossary
-    p_gl = sub.add_parser("glossary", help="WordPress.org 公式日本語用語集の同期・検索・統計確認")
+    p_gl = sub.add_parser("glossary", help="SQLite 用語集 (Locale / Project) の同期・高速検索・統計確認")
     p_gl.add_argument("query", nargs="?", help="検索キーワード (英語または日本語の部分一致)")
-    p_gl.add_argument("--sync", action="store_true", help="WordPress.org から最新の公式日本語用語集 CSV を取得")
-    p_gl.add_argument("--output", help="--sync 時の保存先パス (省略時は同梱 CSV を更新)")
-    p_gl.add_argument("--stats", action="store_true", help="用語集の収録数・チェック対象統計を表示")
+    p_gl.add_argument("--slug", default="", help="プロジェクト用語集の対象スラッグ/パス (例: ai, woocommerce, meta/playground)")
+    p_gl.add_argument("--sync", action="store_true", help="WordPress.org から最新用語集を SQLite へ同期 (--slug 指定時は Project、省略時は Locale)")
+    p_gl.add_argument("--locale", default="ja", help="ロケール (既定: ja)")
+    p_gl.add_argument("--set", dest="translation_set", default="default")
+    p_gl.add_argument("--db", help="SQLite DB パス (既定: ~/.cache/wpja/glossary.sqlite3 / 環境変数 WPJA_GLOSSARY_DB)")
+    p_gl.add_argument("--output-csv", help="Locale 同期時に CSV ファイルも書き出すパス")
+    p_gl.add_argument("--stats", action="store_true", help="SQLite に保存された用語集の統計と同期済みソース一覧を表示")
     p_gl.add_argument("--json", action="store_true")
     p_gl.set_defaults(func=cmd_glossary)
 
@@ -831,56 +869,93 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def cmd_glossary(args: argparse.Namespace) -> int:
+    db_path = Path(args.db) if args.db else resolve_glossary_db_path()
+    slug = (args.slug or "").strip()
+
     if args.sync:
-        dest = Path(args.output) if args.output else None
-        saved_path, row_count = sync_official_glossary(dest)
-        stats = glossary_stats(saved_path)
-        if args.json:
-            print(
-                json.dumps(
-                    {"synced": str(saved_path), "rows": row_count, "stats": stats},
-                    ensure_ascii=False,
-                    indent=2,
-                )
+        if slug:
+            res = sync_project_glossary(
+                slug,
+                db_path=db_path,
+                locale=args.locale,
+                translation_set=args.translation_set,
             )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"Project glossary 同期完了 ({slug}) -> {res['db_path']}")
+                for sub in res["subprojects"]:
+                    print(f"  - {sub['subproject']}: {sub['status']} ({sub['rows']} 行) {sub['url']}")
+            return 0
+
+        csv_dest = Path(args.output_csv) if args.output_csv else None
+        res = sync_official_glossary(
+            dest=csv_dest,
+            db_path=db_path,
+            locale=args.locale,
+            translation_set=args.translation_set,
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
-            print(f"公式日本語用語集を更新しました: {saved_path} ({row_count} 行 / マージ後 {stats['merged_total_terms']} 語)")
+            print(
+                f"Locale glossary 同期完了 ({res['locale']}/{res['translation_set']}): "
+                f"{res['rows']} 行 -> {res['db_path']}"
+            )
         return 0
 
     if args.stats or not args.query:
-        stats = glossary_stats()
+        stats = glossary_stats(slug=slug, db_path=db_path)
         if args.json:
             print(json.dumps(stats, ensure_ascii=False, indent=2))
         else:
-            print(f"公式 CSV: {stats['csv_path']} ({stats['official_csv_terms']} 語)")
+            print(f"SQLite DB: {stats['db_path']}")
+            scope_label = f" + project:{slug} ({stats['project_terms']} 語)" if slug else ""
             print(
                 f"統合用語集: {stats['merged_total_terms']} 語 "
-                f"(warning 照合: {stats['strict_warning_terms']} 語 / "
+                f"(locale: {stats['locale_terms']} 語{scope_label} / "
+                f"warning 照合: {stats['strict_warning_terms']} 語 / "
                 f"review 照合: {stats['review_check_terms']} 語 / "
                 f"禁止表記パターン: {stats['banned_ja_patterns']} 件)"
             )
+            if stats["sources"]:
+                print("\n保存済み用語集ソース:")
+                for s in stats["sources"]:
+                    name = (
+                        f"{s['scope']}:{s['locale']}/{s['translation_set']}"
+                        if s["scope"] == "locale"
+                        else f"{s['scope']}:{s['slug']}/{s['subproject'] or 'root'}"
+                    )
+                    print(f"  - {name}: {s['entry_count']} 行 (synced: {s['synced_at'][:19]})")
         return 0
 
-    q = args.query.strip().lower()
-    terms = get_merged_glossary(str(resolve_glossary_csv_path()))
-    hits = [
-        {
-            "en": t.en,
-            "ja": t.ja,
-            "accepted_ja": list(t.expected_variants),
-            "check_severity": t.check_severity or "hint-only",
-            "note": t.note,
-        }
-        for t in terms
-        if q in t.en.lower() or q in t.ja.lower() or any(q in v.lower() for v in t.expected_variants)
-    ]
+    # Instant SQLite search + curated rule lookup
+    db_hits = search_glossary_db(
+        args.query,
+        slug=slug,
+        db_path=db_path,
+        locale=args.locale,
+        translation_set=args.translation_set,
+    )
     if args.json:
-        print(json.dumps({"query": args.query, "count": len(hits), "matches": hits}, ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                {"query": args.query, "slug": slug, "count": len(db_hits), "matches": db_hits},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
     else:
-        print(f"用語集検索 '{args.query}': {len(hits)} 件")
-        for h in hits[:40]:
-            note = f" ({h['note']})" if h["note"] else ""
-            print(f"  [{h['check_severity']}] {h['en']} => {h['ja']}{note}")
+        scope_desc = f" (locale + project:{slug})" if slug else " (all SQLite sources)"
+        print(f"用語集検索 '{args.query}'{scope_desc}: {len(db_hits)} 件")
+        for h in db_hits:
+            src = (
+                "locale"
+                if h["scope"] == "locale"
+                else f"project:{h['slug']}/{h['subproject'] or 'root'}"
+            )
+            desc = f" — {h['description']}" if h["description"] else ""
+            print(f"  [{src}] {h['en']} => {h['ja']}{desc}")
     return 0
 
 

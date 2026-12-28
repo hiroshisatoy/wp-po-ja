@@ -143,6 +143,77 @@ class GlossaryAndTMTests(unittest.TestCase):
         )
         self.assertEqual(lint_entry(doc_meta.entries[0], file_name="t.po"), [])
 
+    def test_sqlite_locale_and_project_glossary_override(self):
+        from wpja.glossary import clear_glossary_caches, check_glossary_compliance
+        from wpja.glossary_db import (
+            ensure_db_seeded,
+            infer_project_slug_from_filename,
+            search_glossary_db,
+            upsert_glossary_rows,
+        )
+
+        self.assertEqual(
+            infer_project_slug_from_filename("wp-plugins-presence-api-stable-ja.po"),
+            "presence-api",
+        )
+        self.assertEqual(
+            infer_project_slug_from_filename("wp-plugins-ai-stable-readme-ja.po"),
+            "ai",
+        )
+        self.assertEqual(
+            infer_project_slug_from_filename("meta-playground-ja.po"),
+            "meta/playground",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "glossary.sqlite3"
+            ensure_db_seeded(db_path)
+
+            # Insert a plugin-specific project glossary for 'woocommerce'
+            upsert_glossary_rows(
+                db_path,
+                scope="project",
+                locale="ja",
+                translation_set="default",
+                slug="woocommerce",
+                subproject="dev",
+                source_url="https://example.test/woo",
+                rows=[
+                    {"en": "product", "ja": "商品", "pos": "noun", "description": "Woo term"},
+                    {"en": "Editorial Note", "ja": "修正案ノート", "pos": "noun", "description": ""},
+                ],
+            )
+            clear_glossary_caches()
+
+            # Project glossary hints are injected only when slug matches
+            woo_hints = match_glossary_for_source(
+                "Add a new product and Editorial Note", slug="woocommerce", db_path=db_path
+            )
+            self.assertIn("product", woo_hints)
+            self.assertIn("project:woocommerce", woo_hints["product"])
+            self.assertIn("Editorial Note", woo_hints)
+
+            other_hints = match_glossary_for_source(
+                "Add a new product", slug="other-plugin", db_path=db_path
+            )
+            self.assertNotIn("product", other_hints)
+
+            # Compliance check enforces project glossary for matching slug
+            bad = check_glossary_compliance(
+                "Add a new product", "新しい製品を追加", slug="woocommerce", db_path=db_path
+            )
+            self.assertTrue(any(m.en == "product" and m.rule == "R05_GLOSSARY_CHECK" for m in bad))
+            good = check_glossary_compliance(
+                "Add a new product", "新しい商品を追加", slug="woocommerce", db_path=db_path
+            )
+            self.assertFalse(any(m.en == "product" for m in good))
+
+            # Instant SQLite search finds both project and locale entries
+            hits = search_glossary_db("product", slug="woocommerce", db_path=db_path)
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["ja"], "商品")
+            self.assertEqual(hits[0]["scope"], "project")
+
     def test_tm_exact_priority_and_similarity(self):
         stable = parse_po(
             SAMPLE_HEADER

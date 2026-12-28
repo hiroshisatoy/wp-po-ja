@@ -395,8 +395,98 @@ JA_BANNED_TERMS: tuple[tuple[re.Pattern[str], str, str], ...] = (
 )
 
 
+def clear_glossary_caches() -> None:
+    """Clear all in-process LRU caches after SQLite glossary updates."""
+    _load_sqlite_scope_terms.cache_clear()
+    get_merged_glossary.cache_clear()
+    _get_checkable_glossary_and_prefilter.cache_clear()
+
+
+def _rows_to_glossary_terms(
+    rows: list[dict[str, str]],
+    *,
+    scope: str,
+    slug: str = "",
+) -> tuple[GlossaryTerm, ...]:
+    """Convert raw SQLite rows into deduplicated GlossaryTerm tuples."""
+    grouped: dict[str, list[dict[str, str]]] = {}
+    for row in rows:
+        en = row["en"].strip()
+        if not en:
+            continue
+        grouped.setdefault(en.lower(), []).append(row)
+
+    terms: list[GlossaryTerm] = []
+    for key, items in grouped.items():
+        en_display = items[-1]["en"]
+        ja_unique = list(dict.fromkeys(r["ja"].strip() for r in items if r["ja"].strip()))
+        if not ja_unique:
+            continue
+        pos_set = {r.get("pos", "").strip().lower() for r in items if r.get("pos")}
+        notes = [r["description"].strip() for r in items if r.get("description", "").strip()]
+        raw_note = notes[-1][:60] if notes else ""
+        if scope == "project":
+            tag = f"project:{slug}"
+            note = f"{tag}; {raw_note}" if raw_note else tag
+            # Project glossary entries are plugin-authoritative: check nouns/phrases as review
+            # (or warning if already a strict term), skip single-word generic verbs that inflect.
+            is_single_verb = ("verb" in pos_set and "noun" not in pos_set and " " not in key)
+            if key in STRICT_WARNING_TERMS:
+                sev: str | None = "warning"
+            elif is_single_verb or key in BATCH_HINT_STOPWORDS:
+                sev = None
+            else:
+                sev = "review"
+            accepted = tuple(ja_unique)
+            show_batch = True
+        else:
+            note = raw_note
+            accepted = EXTRA_ACCEPTED_JA.get(key, tuple(ja_unique))
+            if key in STRICT_WARNING_TERMS:
+                sev = "warning"
+            elif key in REVIEW_CHECK_TERMS:
+                sev = "review"
+            else:
+                sev = None
+            show_batch = key not in BATCH_HINT_STOPWORDS
+
+        terms.append(
+            GlossaryTerm(
+                en=en_display,
+                ja=" / ".join(ja_unique),
+                pattern=_build_english_pattern(en_display),
+                note=note,
+                accepted_ja=accepted,
+                check_severity=sev,
+                show_in_batch=show_batch,
+            )
+        )
+    return tuple(terms)
+
+
+@lru_cache(maxsize=32)
+def _load_sqlite_scope_terms(
+    db_path_str: str,
+    scope: str,
+    slug: str = "",
+    locale: str = "ja",
+    translation_set: str = "default",
+) -> tuple[GlossaryTerm, ...]:
+    from wpja.glossary_db import load_entries_from_db
+
+    db_path = Path(db_path_str) if db_path_str else None
+    rows = load_entries_from_db(
+        db_path,
+        scope=scope,
+        slug=slug,
+        locale=locale,
+        translation_set=translation_set,
+    )
+    return _rows_to_glossary_terms(rows, scope=scope, slug=slug)
+
+
 def resolve_glossary_csv_path(csv_path: Path | None = None) -> Path:
-    """Resolve the active official glossary CSV path (arg > WPJA_GLOSSARY_CSV > bundled)."""
+    """Resolve the active bundled/custom official glossary CSV path."""
     if csv_path is not None:
         return csv_path
     env_path = os.environ.get("WPJA_GLOSSARY_CSV", "").strip()
@@ -408,88 +498,76 @@ def resolve_glossary_csv_path(csv_path: Path | None = None) -> Path:
 def sync_official_glossary(
     dest: Path | None = None,
     *,
-    url: str = OFFICIAL_GLOSSARY_CSV_URL,
-) -> tuple[Path, int]:
-    """Download the latest WordPress.org Japanese official glossary CSV."""
-    target = dest or BUNDLED_GLOSSARY_CSV
-    req = Request(url, headers={"User-Agent": USER_AGENT})
-    with urlopen(req, timeout=30) as resp:
-        if getattr(resp, "status", 200) != 200:
-            raise ValueError(f"HTTP {resp.status}: {url}")
-        raw = resp.read().decode("utf-8-sig")
-    rows = list(csv.DictReader(raw.splitlines()))
-    if not rows or "en" not in rows[0] or "ja" not in rows[0]:
-        raise ValueError(f"不正な用語集 CSV 形式です: {url}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(raw, encoding="utf-8")
-    load_official_glossary_csv.cache_clear()
-    get_merged_glossary.cache_clear()
-    _get_checkable_glossary_and_prefilter.cache_clear()
-    return target, len(rows)
+    db_path: Path | None = None,
+    locale: str = "ja",
+    translation_set: str = "default",
+) -> dict:
+    """Sync the WordPress.org official locale glossary into SQLite (and optional CSV)."""
+    from wpja.glossary_db import sync_locale_glossary_db
+
+    result = sync_locale_glossary_db(
+        db_path,
+        locale=locale,
+        translation_set=translation_set,
+        also_write_csv=dest,
+    )
+    clear_glossary_caches()
+    return result
 
 
-@lru_cache(maxsize=4)
-def load_official_glossary_csv(csv_path_str: str = "") -> tuple[GlossaryTerm, ...]:
-    """Parse the official WordPress.org Japanese glossary CSV into GlossaryTerm entries."""
-    path = Path(csv_path_str) if csv_path_str else resolve_glossary_csv_path()
-    if not path.is_file():
-        return ()
+def sync_project_glossary(
+    slug: str,
+    *,
+    db_path: Path | None = None,
+    locale: str = "ja",
+    translation_set: str = "default",
+    subprojects: tuple[str, ...] | None = None,
+) -> dict:
+    """Sync a WordPress.org project glossary (e.g. 'ai', 'woocommerce', 'meta/playground') into SQLite."""
+    from wpja.glossary_db import sync_project_glossary_db
 
-    grouped: dict[str, list[tuple[str, str, str]]] = {}
-    with path.open(encoding="utf-8-sig", newline="") as f:
-        for row in csv.DictReader(f):
-            en = (row.get("en") or "").strip()
-            ja = (row.get("ja") or "").strip()
-            desc = (row.get("description") or "").strip()
-            if not en:
-                continue
-            grouped.setdefault(en.lower(), []).append((en, ja, desc))
-
-    terms: list[GlossaryTerm] = []
-    for key, items in grouped.items():
-        en_display = items[0][0]
-        ja_list = [j for _, j, _ in items if j]
-        ja_unique = list(dict.fromkeys(ja_list))
-        if not ja_unique:
-            continue
-        notes = [d for _, _, d in items if d]
-        note = notes[0][:60] if notes else ""
-        accepted = EXTRA_ACCEPTED_JA.get(key, tuple(ja_unique))
-        if key in STRICT_WARNING_TERMS:
-            sev: str | None = "warning"
-        elif key in REVIEW_CHECK_TERMS:
-            sev = "review"
-        else:
-            sev = None
-        terms.append(
-            GlossaryTerm(
-                en=en_display,
-                ja=" / ".join(ja_unique),
-                pattern=_build_english_pattern(en_display),
-                note=note,
-                accepted_ja=accepted,
-                check_severity=sev,
-                show_in_batch=key not in BATCH_HINT_STOPWORDS,
-            )
-        )
-    return tuple(terms)
+    result = sync_project_glossary_db(
+        slug,
+        db_path,
+        locale=locale,
+        translation_set=translation_set,
+        subprojects=subprojects,
+    )
+    clear_glossary_caches()
+    return result
 
 
-@lru_cache(maxsize=4)
-def get_merged_glossary(csv_path_str: str = "") -> tuple[GlossaryTerm, ...]:
-    """Return curated + official CSV glossary terms, ordered longest-first."""
+@lru_cache(maxsize=32)
+def get_merged_glossary(
+    slug: str = "",
+    db_path_str: str = "",
+    locale: str = "ja",
+    translation_set: str = "default",
+) -> tuple[GlossaryTerm, ...]:
+    """Return merged glossary terms ordered longest-first.
+
+    Resolution priority (highest wins):
+    1. Project glossary in SQLite for `slug` (plugin/project-specific rules)
+    2. Curated style-guide rules (`EN_TO_JA_GLOSSARY`)
+    3. Official Locale glossary in SQLite (seeded from bundled CSV)
+    """
+    from wpja.glossary_db import resolve_glossary_db_path
+
+    resolved_db = str(resolve_glossary_db_path(Path(db_path_str) if db_path_str else None))
     by_key: dict[str, GlossaryTerm] = {}
-    # Load official CSV first, then overlay curated rules (curated wins on same key)
-    for t in load_official_glossary_csv(csv_path_str):
+
+    # Layer 1: Official Locale glossary from SQLite
+    for t in _load_sqlite_scope_terms(resolved_db, "locale", "", locale, translation_set):
         by_key[t.en.lower()] = t
+
+    # Layer 2: Curated style-guide rules (preserve rich notes and canonical JA variants)
     for t in EN_TO_JA_GLOSSARY:
         key = t.en.lower()
         if key in by_key:
-            csv_term = by_key[key]
-            # Preserve curated rule while inheriting extra CSV variants if not overridden
+            loc_term = by_key[key]
             merged_accepted = EXTRA_ACCEPTED_JA.get(
                 key,
-                tuple(dict.fromkeys((*t.expected_variants, *csv_term.expected_variants)))
+                tuple(dict.fromkeys((*t.expected_variants, *loc_term.expected_variants)))
                 if t.check_severity == "review"
                 else t.expected_variants,
             )
@@ -499,13 +577,18 @@ def get_merged_glossary(csv_path_str: str = "") -> tuple[GlossaryTerm, ...]:
                 pattern=t.pattern,
                 note=t.note,
                 accepted_ja=merged_accepted,
-                check_severity=t.check_severity or csv_term.check_severity,
+                check_severity=t.check_severity or loc_term.check_severity,
                 show_in_batch=t.show_in_batch,
             )
         else:
             by_key[key] = t
 
-    # Longest English phrases first so compound terms match before their sub-words
+    # Layer 3: Project glossary from SQLite (highest priority for this plugin/project)
+    if slug:
+        for t in _load_sqlite_scope_terms(resolved_db, "project", slug, locale, translation_set):
+            key = t.en.lower()
+            by_key[key] = t
+
     ordered = sorted(by_key.values(), key=lambda t: (-len(t.en), t.en.lower()))
     return tuple(ordered)
 
@@ -517,7 +600,6 @@ def _match_terms_with_span_masking(
     """Match glossary terms longest-first, masking matched spans to prevent sub-word overlap."""
     clean = TAG_AND_CODE_STRIP_RE.sub(" ", text)
     clean = PH_STRIP_RE.sub(" ", clean)
-    # Mask matched character intervals
     occupied = [False] * len(clean)
     matched: list[GlossaryTerm] = []
 
@@ -534,11 +616,17 @@ def _match_terms_with_span_masking(
     return matched
 
 
-def match_glossary_for_source(msgid: str, msgid_plural: str = "") -> dict[str, str]:
+def match_glossary_for_source(
+    msgid: str,
+    msgid_plural: str = "",
+    *,
+    slug: str = "",
+    db_path: Path | None = None,
+) -> dict[str, str]:
     """Return a compact `{en: ja}` dict of glossary rules matching words in `msgid`."""
     combined = f"{msgid}\n{msgid_plural}" if msgid_plural else msgid
-    csv_path_str = str(resolve_glossary_csv_path())
-    terms = get_merged_glossary(csv_path_str)
+    db_str = str(db_path) if db_path else ""
+    terms = get_merged_glossary(slug, db_str)
     matched = _match_terms_with_span_masking(combined, terms)
     hits: dict[str, str] = {}
     for term in matched:
@@ -560,12 +648,13 @@ class GlossaryMismatch:
     note: str = ""
 
 
-@lru_cache(maxsize=4)
+@lru_cache(maxsize=32)
 def _get_checkable_glossary_and_prefilter(
-    csv_path_str: str = "",
+    slug: str = "",
+    db_path_str: str = "",
 ) -> tuple[tuple[GlossaryTerm, ...], re.Pattern[str] | None]:
     """Return only checkable terms plus a single combined pre-filter regex."""
-    terms = tuple(t for t in get_merged_glossary(csv_path_str) if t.check_severity)
+    terms = tuple(t for t in get_merged_glossary(slug, db_path_str) if t.check_severity)
     if not terms:
         return (), None
     combined = "|".join(f"(?:{t.pattern.pattern})" for t in terms)
@@ -576,18 +665,20 @@ def check_glossary_compliance(
     msgid: str,
     msgstr: str,
     msgid_plural: str = "",
+    *,
+    slug: str = "",
+    db_path: Path | None = None,
 ) -> list[GlossaryMismatch]:
-    """Check whether `msgstr` includes the official Japanese translation for glossary terms in `msgid`."""
+    """Check whether `msgstr` includes the official/project Japanese translation for glossary terms in `msgid`."""
     if not msgid or not msgstr:
         return []
-    # Skip URL-only or pure technical strings where msgid == msgstr and no Japanese exists
     stripped_src = msgid.strip()
     if stripped_src.startswith(("http://", "https://")) and " " not in stripped_src:
         return []
 
     combined_src = f"{msgid}\n{msgid_plural}" if msgid_plural else msgid
-    csv_path_str = str(resolve_glossary_csv_path())
-    terms, prefilter = _get_checkable_glossary_and_prefilter(csv_path_str)
+    db_str = str(db_path) if db_path else ""
+    terms, prefilter = _get_checkable_glossary_and_prefilter(slug, db_str)
     if not terms or prefilter is None:
         return []
 
@@ -597,7 +688,6 @@ def check_glossary_compliance(
 
     matched = _match_terms_with_span_masking(combined_src, terms)
 
-    # Keep HTML tags out of code blocks, but allow brand names inside prose/links
     target_clean = CODE_BLOCK_ONLY_RE.sub(" ", msgstr)
     target_lower = target_clean.lower()
 
@@ -606,7 +696,6 @@ def check_glossary_compliance(
         expected = term.expected_variants
         if not expected:
             continue
-        # Check if any accepted Japanese variant appears in msgstr
         if any(
             (v.lower() in target_lower) if v.isascii() else (v in target_clean)
             for v in expected
@@ -629,18 +718,29 @@ def check_glossary_compliance(
     return mismatches
 
 
-def glossary_stats(csv_path: Path | None = None) -> dict[str, int | str]:
-    """Return summary counts for the active merged glossary."""
-    resolved = resolve_glossary_csv_path(csv_path)
-    csv_terms = load_official_glossary_csv(str(resolved))
-    merged = get_merged_glossary(str(resolved))
+def glossary_stats(
+    *,
+    slug: str = "",
+    db_path: Path | None = None,
+) -> dict:
+    """Return summary counts and SQLite source list for the active glossary."""
+    from wpja.glossary_db import list_glossary_sources, resolve_glossary_db_path
+
+    resolved = resolve_glossary_db_path(db_path)
+    sources = list_glossary_sources(resolved)
+    db_str = str(resolved)
+    merged = get_merged_glossary(slug, db_str)
+    locale_terms = _load_sqlite_scope_terms(db_str, "locale", "")
+    project_terms = _load_sqlite_scope_terms(db_str, "project", slug) if slug else ()
     return {
-        "csv_path": str(resolved),
-        "csv_exists": int(resolved.is_file()),
-        "official_csv_terms": len(csv_terms),
+        "db_path": str(resolved),
+        "slug": slug,
+        "locale_terms": len(locale_terms),
+        "project_terms": len(project_terms),
         "curated_terms": len(EN_TO_JA_GLOSSARY),
         "merged_total_terms": len(merged),
         "strict_warning_terms": sum(1 for t in merged if t.check_severity == "warning"),
         "review_check_terms": sum(1 for t in merged if t.check_severity == "review"),
         "banned_ja_patterns": len(JA_BANNED_TERMS),
+        "sources": sources,
     }

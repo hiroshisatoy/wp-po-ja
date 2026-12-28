@@ -17,6 +17,7 @@ from pathlib import Path
 
 from wpja.cst import EntryKey, PODocument, POEntry
 from wpja.glossary import JA_BANNED_TERMS, check_glossary_compliance
+from wpja.glossary_db import infer_project_slug_from_filename
 
 PH_RE = re.compile(r"%(?:\d+\$)?[sdifuxX]|%hash%|\{\{[^}]+\}\}")
 HTML_TAG_RE = re.compile(r"</?([a-zA-Z][a-zA-Z0-9-]*)[^>]*>")
@@ -234,6 +235,7 @@ def lint_entry(
     file_name: str,
     nplurals: int = 1,
     check_untranslated: bool = True,
+    project_slug: str = "",
 ) -> list[Diagnostic]:
     """Run Tier 1 (error), Tier 2 (warning), and Tier 3 (review) checks on a single POEntry."""
     diags: list[Diagnostic] = []
@@ -424,7 +426,13 @@ def lint_entry(
             for marker in ("plugin name", "theme name", "author of the plugin", "author uri")
         )
         if not is_metadata_name:
-            for gm in check_glossary_compliance(entry.msgid, text, entry.msgid_plural):
+            effective_slug = project_slug or infer_project_slug_from_filename(file_name)
+            for gm in check_glossary_compliance(
+                entry.msgid,
+                text,
+                entry.msgid_plural,
+                slug=effective_slug,
+            ):
                 # Avoid duplicate warning if JA_BANNED_TERMS already suggested the same term
                 if any(exp in banned_suggestions for exp in gm.expected):
                     continue
