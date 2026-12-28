@@ -96,6 +96,53 @@ class GlossaryAndTMTests(unittest.TestCase):
         self.assertNotIn("taxonomy", hits)
         self.assertNotIn("Gutenberg", hits)
 
+        # Official bundled WordPress.org JA CSV terms are also injected
+        csv_hits = match_glossary_for_source(
+            "Check Screen Options and Bulk Actions in the admin bar for this Custom Post Type."
+        )
+        self.assertIn("Screen Options", csv_hits)
+        self.assertIn("Bulk Actions", csv_hits)
+        self.assertIn("admin bar", csv_hits)
+        self.assertIn("Custom Post Type", csv_hits)
+
+    def test_official_glossary_en_to_ja_compliance_checks(self):
+        # Tier 2 (warning): unambiguous official terms missing in msgstr
+        for en, bad_ja, good_ja in (
+            ("Set Featured Image", "注目画像を設定", "アイキャッチ画像を設定"),
+            ("Update permalink", "固定リンクを更新", "パーマリンクを更新"),
+            ("Open Media Library", "メディア庫を開く", "メディアライブラリを開く"),
+            (
+                'Ask in <a href="https://wordpress.slack.com/">WordPress Slack</a>.',
+                '<a href="https://wordpress.slack.com/">ワードプレス Slack</a> で質問。',
+                '<a href="https://wordpress.slack.com/">WordPress Slack</a> で質問。',
+            ),
+        ):
+            doc_bad = parse_po(SAMPLE_HEADER + f'\nmsgid "{en}"\nmsgstr "{bad_ja}"\n')
+            bad_rules = [d.rule for d in lint_entry(doc_bad.entries[0], file_name="t.po")]
+            self.assertIn("W01_GLOSSARY_MISSING", bad_rules, (en, bad_ja))
+
+            doc_good = parse_po(SAMPLE_HEADER + f'\nmsgid "{en}"\nmsgstr "{good_ja}"\n')
+            good_rules = [d.rule for d in lint_entry(doc_good.entries[0], file_name="t.po")]
+            self.assertNotIn("W01_GLOSSARY_MISSING", good_rules, (en, good_ja))
+
+        # Tier 3 (review): context-dependent official terms
+        doc_rev = parse_po(SAMPLE_HEADER + '\nmsgid "Select user role"\nmsgstr "役割を選択"\n')
+        rev_rules = [d.rule for d in lint_entry(doc_rev.entries[0], file_name="t.po")]
+        self.assertIn("R05_GLOSSARY_CHECK", rev_rules)
+
+        # Deduplication: JA_BANNED_TERMS already catches 'ブラウザ', so W01_GLOSSARY_MISSING does not double-fire
+        doc_dup = parse_po(SAMPLE_HEADER + '\nmsgid "Open browser"\nmsgstr "ブラウザを開く"\n')
+        dup_rules = [d.rule for d in lint_entry(doc_dup.entries[0], file_name="t.po")]
+        self.assertIn("W01_GLOSSARY", dup_rules)
+        self.assertNotIn("W01_GLOSSARY_MISSING", dup_rules)
+
+        # Metadata plugin name entries are never translated and must not trigger W01_GLOSSARY_MISSING
+        doc_meta = parse_po(
+            SAMPLE_HEADER
+            + '\n#. Plugin Name of the plugin\nmsgid "AI Provider for Anthropic"\nmsgstr "AI Provider for Anthropic"\n'
+        )
+        self.assertEqual(lint_entry(doc_meta.entries[0], file_name="t.po"), [])
+
     def test_tm_exact_priority_and_similarity(self):
         stable = parse_po(
             SAMPLE_HEADER

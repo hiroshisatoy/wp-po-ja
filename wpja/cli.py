@@ -27,7 +27,13 @@ from wpja.cst import (
     validate_with_msgfmt,
     write_po_atomic,
 )
-from wpja.glossary import match_glossary_for_source
+from wpja.glossary import (
+    get_merged_glossary,
+    glossary_stats,
+    match_glossary_for_source,
+    resolve_glossary_csv_path,
+    sync_official_glossary,
+)
 from wpja.glotpress import (
     DEFAULT_PROJECTS,
     EXPORT_STATUSES,
@@ -812,7 +818,70 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--json", action="store_true")
     p_fin.set_defaults(func=cmd_finish)
 
+    # glossary
+    p_gl = sub.add_parser("glossary", help="WordPress.org 公式日本語用語集の同期・検索・統計確認")
+    p_gl.add_argument("query", nargs="?", help="検索キーワード (英語または日本語の部分一致)")
+    p_gl.add_argument("--sync", action="store_true", help="WordPress.org から最新の公式日本語用語集 CSV を取得")
+    p_gl.add_argument("--output", help="--sync 時の保存先パス (省略時は同梱 CSV を更新)")
+    p_gl.add_argument("--stats", action="store_true", help="用語集の収録数・チェック対象統計を表示")
+    p_gl.add_argument("--json", action="store_true")
+    p_gl.set_defaults(func=cmd_glossary)
+
     return parser
+
+
+def cmd_glossary(args: argparse.Namespace) -> int:
+    if args.sync:
+        dest = Path(args.output) if args.output else None
+        saved_path, row_count = sync_official_glossary(dest)
+        stats = glossary_stats(saved_path)
+        if args.json:
+            print(
+                json.dumps(
+                    {"synced": str(saved_path), "rows": row_count, "stats": stats},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"公式日本語用語集を更新しました: {saved_path} ({row_count} 行 / マージ後 {stats['merged_total_terms']} 語)")
+        return 0
+
+    if args.stats or not args.query:
+        stats = glossary_stats()
+        if args.json:
+            print(json.dumps(stats, ensure_ascii=False, indent=2))
+        else:
+            print(f"公式 CSV: {stats['csv_path']} ({stats['official_csv_terms']} 語)")
+            print(
+                f"統合用語集: {stats['merged_total_terms']} 語 "
+                f"(warning 照合: {stats['strict_warning_terms']} 語 / "
+                f"review 照合: {stats['review_check_terms']} 語 / "
+                f"禁止表記パターン: {stats['banned_ja_patterns']} 件)"
+            )
+        return 0
+
+    q = args.query.strip().lower()
+    terms = get_merged_glossary(str(resolve_glossary_csv_path()))
+    hits = [
+        {
+            "en": t.en,
+            "ja": t.ja,
+            "accepted_ja": list(t.expected_variants),
+            "check_severity": t.check_severity or "hint-only",
+            "note": t.note,
+        }
+        for t in terms
+        if q in t.en.lower() or q in t.ja.lower() or any(q in v.lower() for v in t.expected_variants)
+    ]
+    if args.json:
+        print(json.dumps({"query": args.query, "count": len(hits), "matches": hits}, ensure_ascii=False, indent=2))
+    else:
+        print(f"用語集検索 '{args.query}': {len(hits)} 件")
+        for h in hits[:40]:
+            note = f" ({h['note']})" if h["note"] else ""
+            print(f"  [{h['check_severity']}] {h['en']} => {h['ja']}{note}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
