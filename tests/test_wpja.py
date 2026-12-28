@@ -125,10 +125,22 @@ class GlossaryAndTMTests(unittest.TestCase):
             good_rules = [d.rule for d in lint_entry(doc_good.entries[0], file_name="t.po")]
             self.assertNotIn("W01_GLOSSARY_MISSING", good_rules, (en, good_ja))
 
-        # Tier 3 (review): context-dependent official terms
+        # Tier 3 (review): SQLite-driven official locale terms (including 'network' -> 'サイトネットワーク')
         doc_rev = parse_po(SAMPLE_HEADER + '\nmsgid "Select user role"\nmsgstr "役割を選択"\n')
         rev_rules = [d.rule for d in lint_entry(doc_rev.entries[0], file_name="t.po")]
         self.assertIn("R05_GLOSSARY_CHECK", rev_rules)
+
+        doc_net_bad = parse_po(
+            SAMPLE_HEADER + '\nmsgid "Manage options for this network."\nmsgstr "このネットワークの設定を管理します。"\n'
+        )
+        self.assertIn(
+            "R05_GLOSSARY_CHECK",
+            [d.rule for d in lint_entry(doc_net_bad.entries[0], file_name="t.po")],
+        )
+        doc_net_good = parse_po(
+            SAMPLE_HEADER + '\nmsgid "Manage options for this network."\nmsgstr "このサイトネットワークの設定を管理します。"\n'
+        )
+        self.assertEqual(lint_entry(doc_net_good.entries[0], file_name="t.po"), [])
 
         # Deduplication: JA_BANNED_TERMS already catches 'ブラウザ', so W01_GLOSSARY_MISSING does not double-fire
         doc_dup = parse_po(SAMPLE_HEADER + '\nmsgid "Open browser"\nmsgstr "ブラウザを開く"\n')
