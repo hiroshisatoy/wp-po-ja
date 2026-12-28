@@ -149,81 +149,68 @@ STRICT_WARNING_TERMS: frozenset[str] = frozenset(
     }
 )
 
-# Context-dependent official WordPress terms checked as Tier 3 (`review`) when missing
-# from `msgstr`. Excludes ultra-generic English words that legitimately translate freely.
-REVIEW_CHECK_TERMS: frozenset[str] = frozenset(
+# Minimal blocklist of ultra-generic / heavily inflected English words excluded from
+# automatic SQLite-driven EN->JA compliance checking to avoid noisy false positives.
+# Every other term in SQLite (Locale OR Project glossary) is automatically checked
+# as Tier 3 (`R05_GLOSSARY_CHECK`) or Tier 2 (`W01_GLOSSARY_MISSING` if in STRICT_WARNING_TERMS).
+CHECK_STOPWORDS: frozenset[str] = frozenset(
     {
-        "pagination",
-        "role",
-        "capability",
-        "excerpt",
-        "revision",
-        "attachment",
-        "slug",
-        "trash",
-        "contributor",
-        "subscriber",
-        "administrator",
-        "classic editor",
-        "code editor",
-        "color scheme",
-        "conditional tag",
-        "contact form",
-        "default theme",
-        "featured post",
-        "hosting provider",
-        "name server",
-        "nameserver",
-        "post format",
-        "post status",
-        "post thumbnail",
-        "post type",
-        "template hierarchy",
-        "unified toolbar",
-        "sticky",
-        "deprecated",
-        "referrer",
-        "repository",
-        "responsive",
-        "return value",
-        "toolbar",
-        "sidebar",
-        "category",
-        "query",
-        "navigation",
-        "profile",
-        "draft",
-        "plugin",
-        "theme",
-        "gallery",
-        "feed",
-        "spam",
-        "directory",
-        "folder",
-        "server",
-        "domain mapping",
-        "domain registrar",
-        "embed block",
-        "numbered list",
-        "bullet list",
-        "preformatted",
-        "self-hosted",
-        "ai connector",
-        "alternative text",
-        "text editor",
-        "text block",
-        "reusable block",
-        "reusable template",
-        "poster image",
-        "character set",
-        "character code",
-        "character entity reference",
-        "content delivery network",
-        "inserter tool",
-        "inserter",
-        "quick post",
-        "admin panel",
-        "advanced settings",
+        "all",
+        "already",
+        "are you sure",
+        "area",
+        "author",
+        "block",
+        "comment",
+        "content",
+        "customize",
+        "default",
+        "disable",
+        "drop",
+        "editor",
+        "enable",
+        "error",
+        "filter",
+        "hide",
+        "host",
+        "invalid",
+        "is required",
+        "item",
+        "learn more",
+        "match",
+        "media",
+        "meta",
+        "object",
+        "option",
+        "override",
+        "page",
+        "permission",
+        "ping",
+        "please try again",
+        "poll",
+        "post",
+        "posted in",
+        "posted on",
+        "publish",
+        "reader",
+        "required",
+        "resolve",
+        "screen",
+        "single",
+        "site",
+        "sorry,",
+        "status",
+        "stick",
+        "string",
+        "tag",
+        "term",
+        "thought",
+        "update",
+        "user",
+        "valid",
+        "view",
+        "activate",
+        "deactivate",
     }
 )
 
@@ -428,8 +415,8 @@ def _rows_to_glossary_terms(
         if scope == "project":
             tag = f"project:{slug}"
             note = f"{tag}; {raw_note}" if raw_note else tag
-            # Project glossary entries are plugin-authoritative: check nouns/phrases as review
-            # (or warning if already a strict term), skip single-word generic verbs that inflect.
+            # Project glossary entries are plugin-authoritative: check all except
+            # single-word generic verbs or ultra-generic stopwords.
             is_single_verb = ("verb" in pos_set and "noun" not in pos_set and " " not in key)
             if key in STRICT_WARNING_TERMS:
                 sev: str | None = "warning"
@@ -444,10 +431,10 @@ def _rows_to_glossary_terms(
             accepted = EXTRA_ACCEPTED_JA.get(key, tuple(ja_unique))
             if key in STRICT_WARNING_TERMS:
                 sev = "warning"
-            elif key in REVIEW_CHECK_TERMS:
-                sev = "review"
-            else:
+            elif key in CHECK_STOPWORDS:
                 sev = None
+            else:
+                sev = "review"
             show_batch = key not in BATCH_HINT_STOPWORDS
 
         terms.append(
