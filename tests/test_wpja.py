@@ -192,6 +192,32 @@ class LinterAndNormalizerTests(unittest.TestCase):
         )
         self.assertEqual(self._single_entry_diags("Source #%d <code>x</code>", clean), [])
 
+        # Comma-separated keyword lists keep ASCII commas without W02_ASCII_PUNCT false positives
+        kw_comment = "translators: Comma-separated words people search with to find this screen."
+        self.assertEqual(
+            self._single_entry_diags(
+                "home, overview, activity",
+                "ホーム, 概要, アクティビティ",
+                comment=kw_comment,
+            ),
+            [],
+        )
+        # Normal prose commas and ASCII periods inside comma lists are still flagged
+        self.assertTrue(
+            any(
+                d.rule == "W02_ASCII_PUNCT"
+                for d in self._single_entry_diags("Home, overview", "ホーム, 概要")
+            )
+        )
+        self.assertTrue(
+            any(
+                d.rule == "W02_ASCII_PUNCT"
+                for d in self._single_entry_diags(
+                    "home, overview", "ホーム, 概要.", comment=kw_comment
+                )
+            )
+        )
+
     def test_tier0_normalizer_protects_code_and_fixes_prose(self):
         raw = "  範囲 1～10　件 <code>a～b　</code> を保存しました 。 "
         norm = normalize_translation("Save range.", raw)
