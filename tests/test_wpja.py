@@ -96,6 +96,124 @@ class GlossaryAndTMTests(unittest.TestCase):
         self.assertNotIn("taxonomy", hits)
         self.assertNotIn("Gutenberg", hits)
 
+        # Official bundled WordPress.org JA CSV terms are also injected
+        csv_hits = match_glossary_for_source(
+            "Check Screen Options and Bulk Actions in the admin bar for this Custom Post Type."
+        )
+        self.assertIn("Screen Options", csv_hits)
+        self.assertIn("Bulk Actions", csv_hits)
+        self.assertIn("admin bar", csv_hits)
+        self.assertIn("Custom Post Type", csv_hits)
+
+    def test_official_glossary_en_to_ja_compliance_checks(self):
+        # Tier 2 (warning): unambiguous official terms missing in msgstr
+        for en, bad_ja, good_ja in (
+            ("Set Featured Image", "注目画像を設定", "アイキャッチ画像を設定"),
+            ("Update permalink", "固定リンクを更新", "パーマリンクを更新"),
+            ("Open Media Library", "メディア庫を開く", "メディアライブラリを開く"),
+            (
+                'Ask in <a href="https://wordpress.slack.com/">WordPress Slack</a>.',
+                '<a href="https://wordpress.slack.com/">ワードプレス Slack</a> で質問。',
+                '<a href="https://wordpress.slack.com/">WordPress Slack</a> で質問。',
+            ),
+        ):
+            doc_bad = parse_po(SAMPLE_HEADER + f'\nmsgid "{en}"\nmsgstr "{bad_ja}"\n')
+            bad_rules = [d.rule for d in lint_entry(doc_bad.entries[0], file_name="t.po")]
+            self.assertIn("W01_GLOSSARY_MISSING", bad_rules, (en, bad_ja))
+
+            doc_good = parse_po(SAMPLE_HEADER + f'\nmsgid "{en}"\nmsgstr "{good_ja}"\n')
+            good_rules = [d.rule for d in lint_entry(doc_good.entries[0], file_name="t.po")]
+            self.assertNotIn("W01_GLOSSARY_MISSING", good_rules, (en, good_ja))
+
+        # Tier 3 (review): context-dependent official terms
+        doc_rev = parse_po(SAMPLE_HEADER + '\nmsgid "Select user role"\nmsgstr "役割を選択"\n')
+        rev_rules = [d.rule for d in lint_entry(doc_rev.entries[0], file_name="t.po")]
+        self.assertIn("R05_GLOSSARY_CHECK", rev_rules)
+
+        # Deduplication: JA_BANNED_TERMS already catches 'ブラウザ', so W01_GLOSSARY_MISSING does not double-fire
+        doc_dup = parse_po(SAMPLE_HEADER + '\nmsgid "Open browser"\nmsgstr "ブラウザを開く"\n')
+        dup_rules = [d.rule for d in lint_entry(doc_dup.entries[0], file_name="t.po")]
+        self.assertIn("W01_GLOSSARY", dup_rules)
+        self.assertNotIn("W01_GLOSSARY_MISSING", dup_rules)
+
+        # Metadata plugin name entries are never translated and must not trigger W01_GLOSSARY_MISSING
+        doc_meta = parse_po(
+            SAMPLE_HEADER
+            + '\n#. Plugin Name of the plugin\nmsgid "AI Provider for Anthropic"\nmsgstr "AI Provider for Anthropic"\n'
+        )
+        self.assertEqual(lint_entry(doc_meta.entries[0], file_name="t.po"), [])
+
+    def test_sqlite_locale_and_project_glossary_override(self):
+        from wpja.glossary import clear_glossary_caches, check_glossary_compliance
+        from wpja.glossary_db import (
+            ensure_db_seeded,
+            infer_project_slug_from_filename,
+            search_glossary_db,
+            upsert_glossary_rows,
+        )
+
+        self.assertEqual(
+            infer_project_slug_from_filename("wp-plugins-presence-api-stable-ja.po"),
+            "presence-api",
+        )
+        self.assertEqual(
+            infer_project_slug_from_filename("wp-plugins-ai-stable-readme-ja.po"),
+            "ai",
+        )
+        self.assertEqual(
+            infer_project_slug_from_filename("meta-playground-ja.po"),
+            "meta/playground",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "glossary.sqlite3"
+            ensure_db_seeded(db_path)
+
+            # Insert a plugin-specific project glossary for 'woocommerce'
+            upsert_glossary_rows(
+                db_path,
+                scope="project",
+                locale="ja",
+                translation_set="default",
+                slug="woocommerce",
+                subproject="dev",
+                source_url="https://example.test/woo",
+                rows=[
+                    {"en": "product", "ja": "商品", "pos": "noun", "description": "Woo term"},
+                    {"en": "Editorial Note", "ja": "修正案ノート", "pos": "noun", "description": ""},
+                ],
+            )
+            clear_glossary_caches()
+
+            # Project glossary hints are injected only when slug matches
+            woo_hints = match_glossary_for_source(
+                "Add a new product and Editorial Note", slug="woocommerce", db_path=db_path
+            )
+            self.assertIn("product", woo_hints)
+            self.assertIn("project:woocommerce", woo_hints["product"])
+            self.assertIn("Editorial Note", woo_hints)
+
+            other_hints = match_glossary_for_source(
+                "Add a new product", slug="other-plugin", db_path=db_path
+            )
+            self.assertNotIn("product", other_hints)
+
+            # Compliance check enforces project glossary for matching slug
+            bad = check_glossary_compliance(
+                "Add a new product", "新しい製品を追加", slug="woocommerce", db_path=db_path
+            )
+            self.assertTrue(any(m.en == "product" and m.rule == "R05_GLOSSARY_CHECK" for m in bad))
+            good = check_glossary_compliance(
+                "Add a new product", "新しい商品を追加", slug="woocommerce", db_path=db_path
+            )
+            self.assertFalse(any(m.en == "product" for m in good))
+
+            # Instant SQLite search finds both project and locale entries
+            hits = search_glossary_db("product", slug="woocommerce", db_path=db_path)
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["ja"], "商品")
+            self.assertEqual(hits[0]["scope"], "project")
+
     def test_tm_exact_priority_and_similarity(self):
         stable = parse_po(
             SAMPLE_HEADER

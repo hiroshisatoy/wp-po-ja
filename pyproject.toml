@@ -16,3 +16,6 @@ wpja = "wpja.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["wpja*"]
+
+[tool.setuptools.package-data]
+wpja = ["data/*.csv"]

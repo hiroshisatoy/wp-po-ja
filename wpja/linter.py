@@ -16,7 +16,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from wpja.cst import EntryKey, PODocument, POEntry
-from wpja.glossary import JA_BANNED_TERMS
+from wpja.glossary import JA_BANNED_TERMS, check_glossary_compliance
+from wpja.glossary_db import infer_project_slug_from_filename
 
 PH_RE = re.compile(r"%(?:\d+\$)?[sdifuxX]|%hash%|\{\{[^}]+\}\}")
 HTML_TAG_RE = re.compile(r"</?([a-zA-Z][a-zA-Z0-9-]*)[^>]*>")
@@ -234,6 +235,7 @@ def lint_entry(
     file_name: str,
     nplurals: int = 1,
     check_untranslated: bool = True,
+    project_slug: str = "",
 ) -> list[Diagnostic]:
     """Run Tier 1 (error), Tier 2 (warning), and Tier 3 (review) checks on a single POEntry."""
     diags: list[Diagnostic] = []
@@ -410,11 +412,40 @@ def lint_entry(
                 "半角スペース1字を入れる",
             )
 
-        # Tier 2 & Tier 3: Glossary & discouraged terms
+        # Tier 2 & Tier 3: Glossary & discouraged terms (JA surface patterns)
+        banned_suggestions: set[str] = set()
         for pat, sug, sev in JA_BANNED_TERMS:
             for m in pat.finditer(prose):
                 rule_code = "W01_GLOSSARY" if sev == "warning" else "R04_TERM_REVIEW"
+                banned_suggestions.add(sug)
                 _emit(sev, rule_code, field, f"用語・表記チェック: {m.group()!r}", text, sug)
+
+        # Tier 2 & Tier 3: Source-to-target (msgid x msgstr) official glossary compliance
+        is_metadata_name = any(
+            marker in comments_joined
+            for marker in ("plugin name", "theme name", "author of the plugin", "author uri")
+        )
+        if not is_metadata_name:
+            effective_slug = project_slug or infer_project_slug_from_filename(file_name)
+            for gm in check_glossary_compliance(
+                entry.msgid,
+                text,
+                entry.msgid_plural,
+                slug=effective_slug,
+            ):
+                # Avoid duplicate warning if JA_BANNED_TERMS already suggested the same term
+                if any(exp in banned_suggestions for exp in gm.expected):
+                    continue
+                expected_str = " / ".join(gm.expected)
+                note_suffix = f" ({gm.note})" if gm.note else ""
+                _emit(
+                    gm.severity,
+                    gm.rule,
+                    field,
+                    f"用語集チェック: 原文 {gm.en!r} に対応する公式訳が見つかりません",
+                    text,
+                    f"{expected_str}{note_suffix}",
+                )
 
         # Tier 2: UI `View` rule (3-2)
         if re.match(r"View\b", entry.msgid) and BAD_VIEW_PAT.search(text) and "表示" not in text:
