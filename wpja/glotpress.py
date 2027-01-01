@@ -339,6 +339,24 @@ def commit_only_files(paths: list[Path], message: str) -> str | None:
     return sha
 
 
+def git_previous_commit_for_file(path: Path) -> str | None:
+    """Return the short SHA of the commit immediately before the latest commit touching `path`."""
+    repo = git_repo_root(path)
+    if repo is None:
+        return None
+    rel = path.resolve().relative_to(repo).as_posix()
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "log", "-n", "2", "--format=%h", "--", rel],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    shas = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    return shas[1] if len(shas) >= 2 else None
+
+
 def download_plugin_pos(
     slug: str,
     projects: Iterable[str],
