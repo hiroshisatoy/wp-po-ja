@@ -252,6 +252,124 @@ class PODocument:
         diff_source = (nl + nl).join([header_raw, *selected_blocks]) + nl
         return diff_source, new_count, mod_count
 
+    def extract_diff_entries(
+        self,
+        base_doc: PODocument | None,
+        *,
+        only_new: bool = False,
+    ) -> tuple[list[dict], list[dict]]:
+        """Return `(new_rows, modified_rows)` comparing this document against `base_doc`."""
+        new_rows: list[dict] = []
+        mod_rows: list[dict] = []
+        cur_nplurals = self.nplurals
+        base_nplurals = base_doc.nplurals if base_doc is not None else cur_nplurals
+
+        def _render_trans(entry: POEntry | None) -> str:
+            if entry is None:
+                return ""
+            if entry.is_plural:
+                forms = [entry.msgstr_plural.get(i, "") for i in sorted(entry.msgstr_plural)]
+                if len(forms) <= 1:
+                    return forms[0] if forms else ""
+                return "\n".join(f"[{idx}] {val}" for idx, val in sorted(entry.msgstr_plural.items()))
+            return entry.msgstr
+
+        for entry in self.entries:
+            if not entry.is_translated(cur_nplurals):
+                continue
+            base_entry = base_doc.get_by_key(entry.key) if base_doc is not None else None
+            is_new = base_entry is None or not base_entry.is_translated(base_nplurals)
+            if not is_new:
+                if entry.all_translations() == base_entry.all_translations():
+                    continue
+                if only_new:
+                    continue
+
+            row = {
+                "id": entry.entry_id,
+                "msgctxt": entry.msgctxt,
+                "msgid": entry.msgid,
+                "msgid_plural": entry.msgid_plural,
+                "before": "" if is_new else _render_trans(base_entry),
+                "after": _render_trans(entry),
+                "line": entry.linenum,
+            }
+            if is_new:
+                new_rows.append(row)
+            else:
+                mod_rows.append(row)
+
+        return new_rows, mod_rows
+
+    def format_diff_markdown(
+        self,
+        base_doc: PODocument | None,
+        *,
+        only_new: bool = False,
+        title: str | None = None,
+        base_label: str | None = None,
+    ) -> tuple[str, int, int]:
+        """Render changed entries as GitHub-Flavored Markdown tables.
+
+        Returns `(markdown_text, newly_translated_count, modified_count)`.
+        """
+        new_rows, mod_rows = self.extract_diff_entries(base_doc, only_new=only_new)
+        if not new_rows and not mod_rows:
+            return "", 0, 0
+
+        def _cell(text: str) -> str:
+            s = text.replace("\r\n", "\n").replace("\r", "\n")
+            s = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            s = s.replace("|", "\\|")
+            s = s.replace("\n", "<br>")
+            return s
+
+        def _source_cell(row: dict) -> str:
+            parts: list[str] = []
+            if row["msgctxt"]:
+                parts.append(f"[{row['msgctxt']}] {row['msgid']}")
+            else:
+                parts.append(row["msgid"])
+            if row["msgid_plural"]:
+                parts.append(f"(plural) {row['msgid_plural']}")
+            return _cell("\n".join(parts))
+
+        lines: list[str] = []
+        total = len(new_rows) + len(mod_rows)
+        if title:
+            lines.append(f"## {title}")
+            lines.append("")
+        meta = f"計 {total} 件（新規 {len(new_rows)} / 修正 {len(mod_rows)}）"
+        if base_label:
+            meta += f" — 比較元: `{base_label}`"
+        lines.append(meta)
+        lines.append("")
+
+        if new_rows:
+            lines.append(f"### 新規翻訳（{len(new_rows)} 件）")
+            lines.append("")
+            lines.append("| # | ID | 原文 (`msgid`) | 訳文 (`msgstr`) |")
+            lines.append("|---:|---|---|---|")
+            for idx, row in enumerate(new_rows, 1):
+                lines.append(
+                    f"| {idx} | `{row['id']}` | {_source_cell(row)} | {_cell(row['after'])} |"
+                )
+            lines.append("")
+
+        if mod_rows:
+            lines.append(f"### 既存訳の修正（{len(mod_rows)} 件）")
+            lines.append("")
+            lines.append("| # | ID | 原文 (`msgid`) | 修正前 | 修正後 |")
+            lines.append("|---:|---|---|---|---|")
+            for idx, row in enumerate(mod_rows, 1):
+                lines.append(
+                    f"| {idx} | `{row['id']}` | {_source_cell(row)} | "
+                    f"{_cell(row['before'])} | {_cell(row['after'])} |"
+                )
+            lines.append("")
+
+        return "\n".join(lines), len(new_rows), len(mod_rows)
+
     def apply_updates(
         self,
         updates_by_id: dict[str, dict[str, str]],

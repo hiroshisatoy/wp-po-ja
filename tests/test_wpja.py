@@ -133,6 +133,88 @@ class CSTTests(unittest.TestCase):
             self.assertTrue(out_p.is_file())
             self.assertEqual(len(parse_po(out_p.read_text(encoding="utf-8")).entries), 2)
 
+    def test_format_diff_markdown_and_cli_options(self):
+        base_src = (
+            SAMPLE_HEADER
+            + "\n"
+            + 'msgid "Keep"\n'
+            + 'msgstr "維持"\n'
+            + "\n"
+            + 'msgctxt "button"\n'
+            + 'msgid "Save | <code>v1</code>"\n'
+            + 'msgstr "保存 | 旧"\n'
+            + "\n"
+            + 'msgid "Line 1\\nLine 2"\n'
+            + 'msgstr ""\n'
+        )
+        base_doc = parse_po(base_src)
+        e_edit = base_doc.entries[1]
+        e_new = base_doc.entries[2]
+        updated_src, _ = base_doc.apply_updates(
+            {
+                e_edit.entry_id: {"msgstr": "保存 | 新"},
+                e_new.entry_id: {"msgstr": "1行目\n2行目"},
+            },
+            replace=True,
+        )
+        updated_doc = parse_po(updated_src)
+
+        md_text, new_cnt, mod_cnt = updated_doc.format_diff_markdown(
+            base_doc, title="sample.po", base_label="HEAD"
+        )
+        self.assertEqual((new_cnt, mod_cnt), (1, 1))
+        self.assertIn("### 新規翻訳（1 件）", md_text)
+        self.assertIn("### 既存訳の修正（1 件）", md_text)
+        self.assertIn("Line 1<br>Line 2", md_text)
+        self.assertIn("1行目<br>2行目", md_text)
+        self.assertIn("[button] Save \\| &lt;code&gt;v1&lt;/code&gt;", md_text)
+        self.assertIn("保存 \\| 旧", md_text)
+        self.assertIn("保存 \\| 新", md_text)
+
+        # CLI --format md --stdout and --format both
+        with tempfile.TemporaryDirectory() as tmp:
+            base_p = Path(tmp) / "base.po"
+            cur_p = Path(tmp) / "sample.po"
+            out_dir = Path(tmp) / "out"
+            base_p.write_text(base_src, encoding="utf-8")
+            cur_p.write_text(updated_src, encoding="utf-8")
+
+            stdout_buf = io.StringIO()
+            with redirect_stdout(stdout_buf):
+                code = cli_main(
+                    [
+                        "diff-po",
+                        str(cur_p),
+                        "--base-file",
+                        str(base_p),
+                        "--format",
+                        "md",
+                        "--stdout",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertIn("### 新規翻訳（1 件）", stdout_buf.getvalue())
+            self.assertIn("### 既存訳の修正（1 件）", stdout_buf.getvalue())
+
+            both_buf = io.StringIO()
+            with redirect_stdout(both_buf):
+                code2 = cli_main(
+                    [
+                        "diff-po",
+                        str(cur_p),
+                        "--base-file",
+                        str(base_p),
+                        "--format",
+                        "both",
+                        "--out-dir",
+                        str(out_dir),
+                    ]
+                )
+            self.assertEqual(code2, 0)
+            self.assertTrue((out_dir / "sample-diff.po").is_file())
+            self.assertTrue((out_dir / "sample-diff.md").is_file())
+            self.assertIn("sample-diff.md", both_buf.getvalue())
+
 
 class GlossaryAndTMTests(unittest.TestCase):
     def test_dynamic_per_entry_glossary_injection(self):

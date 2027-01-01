@@ -666,6 +666,38 @@ def cmd_review(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_diff_base(
+    path: Path,
+    doc: PODocument,
+    *,
+    base: str | None = None,
+    base_file: Path | None = None,
+    only_new: bool = False,
+) -> tuple[PODocument | None, str]:
+    """Resolve the comparison base PODocument and human-readable label."""
+    if base_file is not None:
+        return parse_po_file(base_file), str(base_file)
+    if base is not None:
+        base_raw = git_base_source(path, base)
+        base_doc = parse_po(base_raw, path=path) if base_raw is not None else None
+        used_base = base if base_raw is not None else "(新規ファイル)"
+        return base_doc, used_base
+
+    # Auto-detect: try HEAD first (uncommitted changes); if 0 diff, compare against previous commit
+    head_raw = git_base_source(path, "HEAD")
+    head_doc = parse_po(head_raw, path=path) if head_raw is not None else None
+    used_base = "HEAD" if head_raw is not None else "(新規ファイル)"
+    diff_source, _, _ = doc.extract_diff_po(head_doc, only_new=only_new)
+    if not diff_source and head_raw is not None:
+        prev_sha = git_previous_commit_for_file(path)
+        if prev_sha:
+            prev_raw = git_base_source(path, prev_sha)
+            if prev_raw is not None:
+                prev_doc = parse_po(prev_raw, path=path)
+                return prev_doc, f"{prev_sha} (直前コミット)"
+    return head_doc, used_base
+
+
 def _export_diff_pos(
     docs: list[tuple[Path, PODocument]],
     *,
@@ -674,43 +706,36 @@ def _export_diff_pos(
     out_dir: Path = Path("/tmp/wpja-diff"),
     output_path: Path | None = None,
     only_new: bool = False,
+    fmt: str = "po",
+    write_files: bool = True,
 ) -> list[dict]:
-    """Export lossless diff-only PO files for each target document."""
+    """Export lossless diff-only PO files and/or Markdown diff tables."""
     if output_path is not None and len(docs) > 1:
         raise ValueError("-o / --output は単一 PO ファイル指定時のみ使用できます (複数ファイルは --out-dir を使用)")
+    if output_path is not None and fmt == "both":
+        raise ValueError("--format both では -o / --output ではなく --out-dir を使用してください")
     if base_file is not None and len(docs) > 1:
         raise ValueError("--base-file は単一 PO ファイル指定時のみ使用できます")
 
     results: list[dict] = []
     for path, doc in docs:
-        used_base: str
-        base_doc: PODocument | None = None
+        base_doc, used_base = _resolve_diff_base(
+            path, doc, base=base, base_file=base_file, only_new=only_new
+        )
 
-        if base_file is not None:
-            base_doc = parse_po_file(base_file)
-            used_base = str(base_file)
+        diff_source = ""
+        md_text = ""
+        new_cnt = 0
+        mod_cnt = 0
+
+        if fmt in ("po", "both"):
             diff_source, new_cnt, mod_cnt = doc.extract_diff_po(base_doc, only_new=only_new)
-        elif base is not None:
-            base_raw = git_base_source(path, base)
-            base_doc = parse_po(base_raw, path=path) if base_raw is not None else None
-            used_base = base if base_raw is not None else "(新規ファイル)"
-            diff_source, new_cnt, mod_cnt = doc.extract_diff_po(base_doc, only_new=only_new)
-        else:
-            # Auto-detect: try HEAD first (uncommitted changes); if 0 diff, compare against previous commit
-            head_raw = git_base_source(path, "HEAD")
-            head_doc = parse_po(head_raw, path=path) if head_raw is not None else None
-            used_base = "HEAD" if head_raw is not None else "(新規ファイル)"
-            diff_source, new_cnt, mod_cnt = doc.extract_diff_po(head_doc, only_new=only_new)
-            if not diff_source and head_raw is not None:
-                prev_sha = git_previous_commit_for_file(path)
-                if prev_sha:
-                    prev_raw = git_base_source(path, prev_sha)
-                    if prev_raw is not None:
-                        prev_doc = parse_po(prev_raw, path=path)
-                        diff_source, new_cnt, mod_cnt = doc.extract_diff_po(
-                            prev_doc, only_new=only_new
-                        )
-                        used_base = f"{prev_sha} (直前コミット)"
+        if fmt in ("md", "both"):
+            md_text, md_new, md_mod = doc.format_diff_markdown(
+                base_doc, only_new=only_new, title=path.name, base_label=used_base
+            )
+            if fmt == "md":
+                new_cnt, mod_cnt = md_new, md_mod
 
         total_diff = new_cnt + mod_cnt
         if total_diff == 0:
@@ -719,6 +744,7 @@ def _export_diff_pos(
                     "source": str(path),
                     "base": used_base,
                     "output": None,
+                    "md_output": None,
                     "count": 0,
                     "new": 0,
                     "modified": 0,
@@ -726,20 +752,37 @@ def _export_diff_pos(
             )
             continue
 
-        dest = output_path if output_path is not None else (out_dir / f"{path.stem}-diff.po")
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        write_po_atomic(dest, diff_source)
-        results.append(
-            {
-                "source": str(path),
-                "base": used_base,
-                "output": str(dest.resolve()),
-                "markdown_link": f"[{dest.name}]({dest.resolve().as_posix()})",
-                "count": total_diff,
-                "new": new_cnt,
-                "modified": mod_cnt,
-            }
-        )
+        row: dict = {
+            "source": str(path),
+            "base": used_base,
+            "output": None,
+            "md_output": None,
+            "count": total_diff,
+            "new": new_cnt,
+            "modified": mod_cnt,
+        }
+
+        if fmt in ("po", "both"):
+            if write_files:
+                po_dest = output_path if (output_path is not None and fmt == "po") else (out_dir / f"{path.stem}-diff.po")
+                po_dest.parent.mkdir(parents=True, exist_ok=True)
+                write_po_atomic(po_dest, diff_source)
+                row["output"] = str(po_dest.resolve())
+                row["markdown_link"] = f"[{po_dest.name}]({po_dest.resolve().as_posix()})"
+            else:
+                row["po_text"] = diff_source
+
+        if fmt in ("md", "both"):
+            if write_files:
+                md_dest = output_path if (output_path is not None and fmt == "md") else (out_dir / f"{path.stem}-diff.md")
+                md_dest.parent.mkdir(parents=True, exist_ok=True)
+                md_dest.write_text(md_text, encoding="utf-8")
+                row["md_output"] = str(md_dest.resolve())
+                row["md_markdown_link"] = f"[{md_dest.name}]({md_dest.resolve().as_posix()})"
+            else:
+                row["markdown"] = md_text
+
+        results.append(row)
     return results
 
 
@@ -786,6 +829,7 @@ def cmd_finish(args: argparse.Namespace) -> int:
             docs,
             base=args.base if args.base != "HEAD" else None,
             out_dir=diff_dir,
+            fmt="both",
         )
 
     commit_sha = None
@@ -821,11 +865,13 @@ def cmd_finish(args: argparse.Namespace) -> int:
     for link, row in zip(md_links, summaries):
         print(f"- {link} ({row['translated']}/{row['total']}, {row['percent']}%)")
     for drow in diff_results:
-        if drow["output"]:
+        if drow.get("output"):
             print(
                 f"- 差分 PO: {drow['markdown_link']} "
                 f"(計 {drow['count']} 件: 新規 {drow['new']} / 修正 {drow['modified']}, 比較元: {drow['base']})"
             )
+        if drow.get("md_output"):
+            print(f"- 差分表 (MD): {drow['md_markdown_link']}")
     if links:
         print(f"- [日本語翻訳状況ページ]({links['glotpress_locale']})")
     return 0
@@ -837,6 +883,11 @@ def cmd_finish(args: argparse.Namespace) -> int:
 def cmd_diff_po(args: argparse.Namespace) -> int:
     paths = _resolve_target_paths(args)
     docs = _load_target_docs(paths)
+    fmt = getattr(args, "format", "po")
+    to_stdout = getattr(args, "stdout", False)
+    if to_stdout and fmt == "both":
+        raise ValueError("--stdout は --format po または --format md と組み合わせてください")
+
     results = _export_diff_pos(
         docs,
         base=args.base,
@@ -844,19 +895,39 @@ def cmd_diff_po(args: argparse.Namespace) -> int:
         out_dir=Path(args.out_dir),
         output_path=Path(args.output) if args.output else None,
         only_new=args.only_new,
+        fmt=fmt,
+        write_files=not to_stdout,
     )
     if args.json:
         print(json.dumps({"diff_pos": results}, ensure_ascii=False, indent=2))
         return 0
 
+    if to_stdout:
+        chunks = [
+            row["markdown"] if fmt == "md" else row["po_text"]
+            for row in results
+            if row["count"] > 0
+        ]
+        if chunks:
+            print("\n".join(chunks), end="" if chunks[-1].endswith("\n") else "\n")
+        else:
+            print("差分なし")
+        return 0
+
     for row in results:
-        if row["output"]:
+        if row["count"] == 0:
+            print(f"- {row['source']}: 差分なし (比較元: {row['base']})")
+            continue
+        if row.get("output"):
             print(
                 f"- {row['markdown_link']} "
                 f"(計 {row['count']} 件: 新規 {row['new']} / 修正 {row['modified']}, 比較元: {row['base']})"
             )
-        else:
-            print(f"- {row['source']}: 差分なし (比較元: {row['base']})")
+        if row.get("md_output"):
+            print(
+                f"- {row['md_markdown_link']} "
+                f"(計 {row['count']} 件: 新規 {row['new']} / 修正 {row['modified']}, 比較元: {row['base']})"
+            )
     return 0
 
 
@@ -968,19 +1039,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--strict", action="store_true", help="warning 残件も NG とする")
     p_fin.add_argument("--commit", action="store_true", help="検証通過後に変更 PO のみコミット")
     p_fin.add_argument("-m", "--message", help="コミットメッセージ")
-    p_fin.add_argument("--export-diff", action="store_true", help="差分のみの PO ファイルも出力 (/tmp/wpja-diff)")
-    p_fin.add_argument("--diff-dir", help="差分 PO の出力先ディレクトリ (指定時は自動で差分 PO を出力)")
+    p_fin.add_argument("--export-diff", action="store_true", help="差分のみの PO ファイルと差分 Markdown 表も出力 (/tmp/wpja-diff)")
+    p_fin.add_argument("--diff-dir", help="差分 PO・差分表の出力先ディレクトリ (指定時は自動で出力)")
     p_fin.add_argument("--json", action="store_true")
     p_fin.set_defaults(func=cmd_finish)
 
     # diff-po
-    p_dif = sub.add_parser("diff-po", help="新規翻訳・変更エントリのみを含む GlotPress インポート用差分 PO を出力")
+    p_dif = sub.add_parser("diff-po", help="新規翻訳・変更エントリのみを含む差分 PO または差分 Markdown 表を出力")
     _add_target_args(p_dif)
     p_dif.add_argument("--base", default=None, help="Git 比較元リビジョン (省略時は作業ツリー vs HEAD、変更なしなら直前コミットと自動比較)")
     p_dif.add_argument("--base-file", help="Git を使わず直接比較するベース PO ファイルパス")
-    p_dif.add_argument("--out-dir", default="/tmp/wpja-diff", help="差分 PO の出力先ディレクトリ (既定: /tmp/wpja-diff)")
+    p_dif.add_argument("--out-dir", default="/tmp/wpja-diff", help="出力先ディレクトリ (既定: /tmp/wpja-diff)")
     p_dif.add_argument("-o", "--output", help="単一 PO 指定時の出力先ファイルパス")
     p_dif.add_argument("--only-new", action="store_true", help="新規翻訳エントリのみ抽出 (既存訳の修正は除外)")
+    p_dif.add_argument("--format", choices=["po", "md", "both"], default="po", help="出力形式: po (既定), md (Markdown表), both (両方)")
+    p_dif.add_argument("--stdout", action="store_true", help="ファイルに書かず標準出力へ直接出力 (--format md / po 用)")
     p_dif.add_argument("--json", action="store_true")
     p_dif.set_defaults(func=cmd_diff_po)
 
