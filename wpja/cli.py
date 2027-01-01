@@ -48,6 +48,7 @@ from wpja.glotpress import (
     download_plugin_pos,
     fetch_translation_stats,
     git_base_source,
+    git_previous_commit_for_file,
     parse_projects_arg,
     po_filename,
     resolve_slug,
@@ -665,6 +666,83 @@ def cmd_review(args: argparse.Namespace) -> int:
     return 0
 
 
+def _export_diff_pos(
+    docs: list[tuple[Path, PODocument]],
+    *,
+    base: str | None = None,
+    base_file: Path | None = None,
+    out_dir: Path = Path("/tmp/wpja-diff"),
+    output_path: Path | None = None,
+    only_new: bool = False,
+) -> list[dict]:
+    """Export lossless diff-only PO files for each target document."""
+    if output_path is not None and len(docs) > 1:
+        raise ValueError("-o / --output は単一 PO ファイル指定時のみ使用できます (複数ファイルは --out-dir を使用)")
+    if base_file is not None and len(docs) > 1:
+        raise ValueError("--base-file は単一 PO ファイル指定時のみ使用できます")
+
+    results: list[dict] = []
+    for path, doc in docs:
+        used_base: str
+        base_doc: PODocument | None = None
+
+        if base_file is not None:
+            base_doc = parse_po_file(base_file)
+            used_base = str(base_file)
+            diff_source, new_cnt, mod_cnt = doc.extract_diff_po(base_doc, only_new=only_new)
+        elif base is not None:
+            base_raw = git_base_source(path, base)
+            base_doc = parse_po(base_raw, path=path) if base_raw is not None else None
+            used_base = base if base_raw is not None else "(新規ファイル)"
+            diff_source, new_cnt, mod_cnt = doc.extract_diff_po(base_doc, only_new=only_new)
+        else:
+            # Auto-detect: try HEAD first (uncommitted changes); if 0 diff, compare against previous commit
+            head_raw = git_base_source(path, "HEAD")
+            head_doc = parse_po(head_raw, path=path) if head_raw is not None else None
+            used_base = "HEAD" if head_raw is not None else "(新規ファイル)"
+            diff_source, new_cnt, mod_cnt = doc.extract_diff_po(head_doc, only_new=only_new)
+            if not diff_source and head_raw is not None:
+                prev_sha = git_previous_commit_for_file(path)
+                if prev_sha:
+                    prev_raw = git_base_source(path, prev_sha)
+                    if prev_raw is not None:
+                        prev_doc = parse_po(prev_raw, path=path)
+                        diff_source, new_cnt, mod_cnt = doc.extract_diff_po(
+                            prev_doc, only_new=only_new
+                        )
+                        used_base = f"{prev_sha} (直前コミット)"
+
+        total_diff = new_cnt + mod_cnt
+        if total_diff == 0:
+            results.append(
+                {
+                    "source": str(path),
+                    "base": used_base,
+                    "output": None,
+                    "count": 0,
+                    "new": 0,
+                    "modified": 0,
+                }
+            )
+            continue
+
+        dest = output_path if output_path is not None else (out_dir / f"{path.stem}-diff.po")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        write_po_atomic(dest, diff_source)
+        results.append(
+            {
+                "source": str(path),
+                "base": used_base,
+                "output": str(dest.resolve()),
+                "markdown_link": f"[{dest.name}]({dest.resolve().as_posix()})",
+                "count": total_diff,
+                "new": new_cnt,
+                "modified": mod_cnt,
+            }
+        )
+    return results
+
+
 # ---------------------------------------------------------------------------
 # Subcommand 7: finish
 # ---------------------------------------------------------------------------
@@ -701,6 +779,15 @@ def cmd_finish(args: argparse.Namespace) -> int:
                 print(f"  - {p}")
         return 1
 
+    diff_results: list[dict] = []
+    if getattr(args, "export_diff", False) or getattr(args, "diff_dir", None):
+        diff_dir = Path(args.diff_dir) if getattr(args, "diff_dir", None) else Path("/tmp/wpja-diff")
+        diff_results = _export_diff_pos(
+            docs,
+            base=args.base if args.base != "HEAD" else None,
+            out_dir=diff_dir,
+        )
+
     commit_sha = None
     if args.commit:
         label = args.slug or paths[0].stem
@@ -712,20 +799,17 @@ def cmd_finish(args: argparse.Namespace) -> int:
     links = build_plugin_links(validate_slug(args.slug), args.locale) if args.slug else {}
 
     if args.json:
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "warnings": len(warnings),
-                    "commit": commit_sha,
-                    "files": summaries,
-                    "markdown_links": md_links,
-                    "links": links,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        payload = {
+            "ok": True,
+            "warnings": len(warnings),
+            "commit": commit_sha,
+            "files": summaries,
+            "markdown_links": md_links,
+            "links": links,
+        }
+        if diff_results:
+            payload["diff_pos"] = diff_results
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
     print("OK: 構文・原文保護・翻訳完了の検証をすべて通過しました")
@@ -736,8 +820,43 @@ def cmd_finish(args: argparse.Namespace) -> int:
     print("\n成果物リンク:")
     for link, row in zip(md_links, summaries):
         print(f"- {link} ({row['translated']}/{row['total']}, {row['percent']}%)")
+    for drow in diff_results:
+        if drow["output"]:
+            print(
+                f"- 差分 PO: {drow['markdown_link']} "
+                f"(計 {drow['count']} 件: 新規 {drow['new']} / 修正 {drow['modified']}, 比較元: {drow['base']})"
+            )
     if links:
         print(f"- [日本語翻訳状況ページ]({links['glotpress_locale']})")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand 8: diff-po
+# ---------------------------------------------------------------------------
+def cmd_diff_po(args: argparse.Namespace) -> int:
+    paths = _resolve_target_paths(args)
+    docs = _load_target_docs(paths)
+    results = _export_diff_pos(
+        docs,
+        base=args.base,
+        base_file=Path(args.base_file) if args.base_file else None,
+        out_dir=Path(args.out_dir),
+        output_path=Path(args.output) if args.output else None,
+        only_new=args.only_new,
+    )
+    if args.json:
+        print(json.dumps({"diff_pos": results}, ensure_ascii=False, indent=2))
+        return 0
+
+    for row in results:
+        if row["output"]:
+            print(
+                f"- {row['markdown_link']} "
+                f"(計 {row['count']} 件: 新規 {row['new']} / 修正 {row['modified']}, 比較元: {row['base']})"
+            )
+        else:
+            print(f"- {row['source']}: 差分なし (比較元: {row['base']})")
     return 0
 
 
@@ -849,8 +968,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--strict", action="store_true", help="warning 残件も NG とする")
     p_fin.add_argument("--commit", action="store_true", help="検証通過後に変更 PO のみコミット")
     p_fin.add_argument("-m", "--message", help="コミットメッセージ")
+    p_fin.add_argument("--export-diff", action="store_true", help="差分のみの PO ファイルも出力 (/tmp/wpja-diff)")
+    p_fin.add_argument("--diff-dir", help="差分 PO の出力先ディレクトリ (指定時は自動で差分 PO を出力)")
     p_fin.add_argument("--json", action="store_true")
     p_fin.set_defaults(func=cmd_finish)
+
+    # diff-po
+    p_dif = sub.add_parser("diff-po", help="新規翻訳・変更エントリのみを含む GlotPress インポート用差分 PO を出力")
+    _add_target_args(p_dif)
+    p_dif.add_argument("--base", default=None, help="Git 比較元リビジョン (省略時は作業ツリー vs HEAD、変更なしなら直前コミットと自動比較)")
+    p_dif.add_argument("--base-file", help="Git を使わず直接比較するベース PO ファイルパス")
+    p_dif.add_argument("--out-dir", default="/tmp/wpja-diff", help="差分 PO の出力先ディレクトリ (既定: /tmp/wpja-diff)")
+    p_dif.add_argument("-o", "--output", help="単一 PO 指定時の出力先ファイルパス")
+    p_dif.add_argument("--only-new", action="store_true", help="新規翻訳エントリのみ抽出 (既存訳の修正は除外)")
+    p_dif.add_argument("--json", action="store_true")
+    p_dif.set_defaults(func=cmd_diff_po)
 
     # glossary
     p_gl = sub.add_parser("glossary", help="SQLite 用語集 (Locale / Project) の同期・高速検索・統計確認")

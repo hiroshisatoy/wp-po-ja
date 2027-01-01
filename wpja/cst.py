@@ -131,6 +131,7 @@ class POEntry:
     references: tuple[str, ...]
     msgstr_spans: dict[str, tuple[int, int]]
     newline: str = "\n"
+    block_span: tuple[int, int] = (0, 0)
 
     @property
     def key(self) -> EntryKey:
@@ -182,6 +183,7 @@ class PODocument:
     entries: list[POEntry]
     obsolete_count: int = 0
     path: Path | None = None
+    header_span: tuple[int, int] = (0, 0)
     _by_id: dict[str, POEntry] = field(init=False, repr=False)
     _by_key: dict[EntryKey, POEntry] = field(init=False, repr=False)
 
@@ -203,6 +205,52 @@ class PODocument:
 
     def get_by_key(self, key: EntryKey) -> POEntry | None:
         return self._by_key.get(key)
+
+    def extract_diff_po(
+        self,
+        base_doc: PODocument | None,
+        *,
+        only_new: bool = False,
+    ) -> tuple[str, int, int]:
+        """Build a lossless diff-only PO containing the original header plus changed entries.
+
+        Returns `(po_text, newly_translated_count, modified_count)`.
+        """
+        nl = "\r\n" if "\r\n" in self.source else "\n"
+        h_start, h_end = self.header_span
+        header_raw = (
+            self.source[h_start:h_end].rstrip("\r\n")
+            if h_end > h_start
+            else f'msgid ""{nl}msgstr ""{nl}"Content-Type: text/plain; charset=UTF-8\\n"{nl}'
+        )
+
+        selected_blocks: list[str] = []
+        new_count = 0
+        mod_count = 0
+        cur_nplurals = self.nplurals
+        base_nplurals = base_doc.nplurals if base_doc is not None else cur_nplurals
+
+        for entry in self.entries:
+            if not entry.is_translated(cur_nplurals):
+                continue
+            base_entry = base_doc.get_by_key(entry.key) if base_doc is not None else None
+            if base_entry is None or not base_entry.is_translated(base_nplurals):
+                new_count += 1
+            else:
+                if entry.all_translations() == base_entry.all_translations():
+                    continue
+                if only_new:
+                    continue
+                mod_count += 1
+
+            b_start, b_end = entry.block_span
+            if b_end > b_start:
+                selected_blocks.append(self.source[b_start:b_end].rstrip("\r\n"))
+
+        if not selected_blocks:
+            return "", 0, 0
+        diff_source = (nl + nl).join([header_raw, *selected_blocks]) + nl
+        return diff_source, new_count, mod_count
 
     def apply_updates(
         self,
@@ -299,8 +347,11 @@ def parse_po(source: str, path: Path | None = None) -> PODocument:
     seen_keys: set[EntryKey] = set()
     obsolete_count = 0
     seen_header = False
+    header_span: tuple[int, int] = (0, 0)
 
     for b_start, b_end in raw_blocks:
+        block_start_char = line_offsets[b_start]
+        block_end_char = line_offsets[b_end] if b_end < total_lines else len(source)
         flags: list[str] = []
         extracted_comments: list[str] = []
         translator_comments: list[str] = []
@@ -375,6 +426,7 @@ def parse_po(source: str, path: Path | None = None) -> PODocument:
 
         if msgid == "" and not msgctxt and not seen_header:
             seen_header = True
+            header_span = (block_start_char, block_end_char)
             header_msgstr = "".join(fields_chunks.get("msgstr", ()))
             metadata = _parse_metadata(header_msgstr)
             continue
@@ -422,6 +474,7 @@ def parse_po(source: str, path: Path | None = None) -> PODocument:
                 references=tuple(references),
                 msgstr_spans=msgstr_spans,
                 newline=newline,
+                block_span=(block_start_char, block_end_char),
             )
         )
 
@@ -431,6 +484,7 @@ def parse_po(source: str, path: Path | None = None) -> PODocument:
         entries=entries,
         obsolete_count=obsolete_count,
         path=path,
+        header_span=header_span,
     )
 
 

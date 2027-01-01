@@ -81,6 +81,58 @@ class CSTTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--replace"):
             reparsed.apply_updates({e2.entry_id: {"msgstr[0]": "%d個の項目"}}, replace=False)
 
+    def test_extract_diff_po_lossless_and_only_new(self):
+        base_src = (
+            SAMPLE_HEADER
+            + "\n"
+            + "#. keep this comment\n"
+            + 'msgid "Keep"\n'
+            + 'msgstr "維持"\n'
+            + "\n"
+            + 'msgid "Edit me"\n'
+            + 'msgstr "旧訳"\n'
+            + "\n"
+            + 'msgid "New string"\n'
+            + 'msgstr ""\n'
+        )
+        base_doc = parse_po(base_src)
+        e_edit = base_doc.entries[1]
+        e_new = base_doc.entries[2]
+        updated_src, _ = base_doc.apply_updates(
+            {
+                e_edit.entry_id: {"msgstr": "新訳"},
+                e_new.entry_id: {"msgstr": "新規翻訳"},
+            },
+            replace=True,
+        )
+        updated_doc = parse_po(updated_src)
+
+        diff_all, new_cnt, mod_cnt = updated_doc.extract_diff_po(base_doc)
+        self.assertEqual((new_cnt, mod_cnt), (1, 1))
+        diff_parsed = parse_po(diff_all)
+        self.assertEqual(diff_parsed.metadata.get("Plural-Forms"), "nplurals=1; plural=0;")
+        self.assertEqual([e.msgid for e in diff_parsed.entries], ["Edit me", "New string"])
+
+        diff_new_only, new_cnt2, mod_cnt2 = updated_doc.extract_diff_po(base_doc, only_new=True)
+        self.assertEqual((new_cnt2, mod_cnt2), (1, 0))
+        self.assertEqual([e.msgid for e in parse_po(diff_new_only).entries], ["New string"])
+
+        # CLI diff-po with --base-file
+        with tempfile.TemporaryDirectory() as tmp:
+            base_p = Path(tmp) / "base.po"
+            cur_p = Path(tmp) / "cur.po"
+            out_p = Path(tmp) / "out-diff.po"
+            base_p.write_text(base_src, encoding="utf-8")
+            cur_p.write_text(updated_src, encoding="utf-8")
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                code = cli_main(
+                    ["diff-po", str(cur_p), "--base-file", str(base_p), "-o", str(out_p)]
+                )
+            self.assertEqual(code, 0)
+            self.assertTrue(out_p.is_file())
+            self.assertEqual(len(parse_po(out_p.read_text(encoding="utf-8")).entries), 2)
+
 
 class GlossaryAndTMTests(unittest.TestCase):
     def test_dynamic_per_entry_glossary_injection(self):
